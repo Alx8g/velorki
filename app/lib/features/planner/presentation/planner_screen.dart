@@ -702,7 +702,6 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
     _stops.dispose();
     _areaHint.dispose();
     _sheet.dispose();
-    _assistantSlide.dispose();
     _cue.dispose();
     if (_docked) {
       // Deferred: the tree is locked while a widget goes, and the shell
@@ -1157,101 +1156,47 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
     );
   }
 
-  /// Whether the assistant's card is over the sheet: the plan's card stays
-  /// where it was, as it was, under it, and is there again when the AI's
-  /// card goes.
+  /// Whether the assistant's modal sheet is open over the tab.
   bool _assistantOpen = false;
 
-  /// The AI's card coming over the plan's: 0 out of view, 1 in. Opening, it
-  /// slides in along the sheets' travel, in the time and curve a tab's
-  /// sheet settles in; closing, back out from wherever it is. The plan's
-  /// card does not move.
-  late final AnimationController _assistantSlide =
-      AnimationController(vsync: this, duration: tabSheetSettleDuration)
-        ..addStatusListener((_) {
-          if (mounted) setState(() {});
-        });
-  late final Animation<double> _assistantIn = CurvedAnimation(
-    parent: _assistantSlide,
-    curve: tabChromeSlideCurve,
-    reverseCurve: tabChromeSlideCurve.flipped,
-  );
-  late final Animation<double> _assistantOut = ReverseAnimation(_assistantIn);
-
-  /// Which opening of the AI's card this is: each one is a card of its own,
-  /// set up from what the assistant remembers, even one that comes back
-  /// while the last is still sliding out.
-  int _assistantSession = 0;
-
-  /// Whether the AI's card of this opening opens all the way.
-  bool _assistantFull = false;
-
-  /// How much of the screen's length the AI's card covers, as it reports.
-  double _assistantExtent = 0.5;
-
-  /// The screen's length along the sheets' travel, at the last build.
-  double _sheetLength = 0;
-
-  /// The entry that makes the system's back close the assistant's card,
-  /// while it is open.
-  LocalHistoryEntry? _assistantBack;
-
-  /// Opens the assistant in the sheet's place.
+  /// Opens the assistant over the shell, above the floating navigation bar.
   ///
   /// A rider known to be without Plus gets the card all the same, to look
   /// around in, with Subscribe where Ask would be.
-  Future<void> _ask() async => _openAssistant();
+  Future<void> _ask() => _openAssistant();
 
-  void _openAssistant() {
+  Future<void> _openAssistant() async {
     if (_assistantOpen || !mounted) return;
     // Over a plan's card pulled up past its rest the AI's card opens all
-    // the way, its next stop, so that none of the plan's card shows above
-    // it; otherwise at the plan's card's resting height.
+    // the way, its next stop; otherwise at the plan's card's resting height.
     final full = _sheet.isAttached && _sheet.size > _restingSheetSize + 0.005;
-    setState(() {
-      _assistantOpen = true;
-      _assistantFull = full;
-      _assistantSession++;
-    });
-    unawaited(_assistantSlide.forward());
-    // Not docked: the AI's card is up.
+    setState(() => _assistantOpen = true);
+    // Not docked: a modal sheet is up, and the tab's own card is moving out
+    // from behind it (see coverTabSheet).
     _reportDocked(false);
-    final extent = full ? _maxSheetSize : _restingSheetSize;
-    _assistantExtent = extent;
-    _onSheetExtent(extent);
-    late final LocalHistoryEntry entry;
-    entry = LocalHistoryEntry(
-      onRemove: () {
-        // Back: the entry went by itself.
-        if (!identical(_assistantBack, entry)) return;
-        _assistantBack = null;
-        _assistantClosed(null);
+    _onSheetExtent(full ? _maxSheetSize : _restingSheetSize);
+    final intent = await showAssistantSheet(
+      context,
+      map: _map,
+      chromeTop: _ownControlsTop,
+      openFull: full,
+      onExtent: (extent) {
+        if (mounted) _onSheetExtent(extent);
       },
     );
-    _assistantBack = entry;
-    ModalRoute.of(context)?.addLocalHistoryEntry(entry);
-  }
-
-  /// The assistant's card asked to go, with what it handed over.
-  void _closeAssistant(ResolvedIntent? intent) {
-    final entry = _assistantBack;
-    _assistantBack = null;
-    entry?.remove();
+    if (!mounted) return;
+    setState(() => _assistantOpen = false);
+    if (_sheet.isAttached) _onSheetExtent(_sheet.size);
     _assistantClosed(intent);
   }
 
-  /// The assistant's card has gone: the plan's card is back as it was, and
-  /// whatever the assistant produced is shown.
+  /// The assistant has gone: whatever it produced is shown.
   ///
   /// A loop with no place to ride past is running as a loop search, so the
   /// loop sheet opens on it and the card comes back once it is done. Anything
   /// else — a loop through places, a point-to-point route — is on the map.
   void _assistantClosed(ResolvedIntent? intent) {
-    if (!_assistantOpen || !mounted) return;
-    setState(() => _assistantOpen = false);
-    unawaited(_assistantSlide.reverse());
-    if (_sheet.isAttached) _onSheetExtent(_sheet.size);
-    if (intent == null) return;
+    if (!mounted || intent == null) return;
     if (intent is LoopIntent && intent.via.isEmpty) {
       unawaited(_loopForAssistant(intent));
       return;
@@ -1289,7 +1234,7 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
         ends: found ? planEnds(planner) : null,
       )
       ..mode = found ? AssistantMode.thisRoute : AssistantMode.newRoute;
-    _openAssistant();
+    unawaited(_openAssistant());
   }
 
   /// Goes to the Record tab to ride the plan: the ride follows it and the
@@ -1409,7 +1354,6 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
     // its end; sideways it is the same sheet turned, coming out from the
     // rail's side over the screen's width.
     final geometry = SheetGeometry.of(context);
-    _sheetLength = geometry.length;
     final bottomInset = geometry.endInset;
     // Collapsed, only the handle strip is left beside the floating
     // navigation bar, which the padding already covers under `extendBody`:
@@ -1765,10 +1709,8 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
                         ),
                       ),
               ),
-              // Where it is, as it is, while the AI's card is over it, but
-              // neither touched nor read out meanwhile: nothing of it is moved
-              // or pressed from under that card, and the map around them stays
-              // the map.
+              // While the assistant's modal sheet is up the planner's card is
+              // neither touched nor read out from underneath it.
               IgnorePointer(
                 ignoring: _assistantOpen,
                 child: ExcludeSemantics(
@@ -1858,30 +1800,6 @@ class _PlannerScreenState extends ConsumerState<PlannerScreen>
                   ),
                 ),
               ),
-              // The AI's card, over the planner's: no barrier, so the map
-              // above it is the planner's map as ever. Kept while it slides out.
-              if (_assistantOpen || !_assistantSlide.isDismissed)
-                Positioned.fill(
-                  child: SheetSlide(
-                    hidden: _assistantOut,
-                    distance: () => _assistantExtent * _sheetLength + 24,
-                    child: IgnorePointer(
-                      // On its way out it takes no more touches.
-                      ignoring: !_assistantOpen,
-                      child: AssistantSheet(
-                        key: ValueKey<int>(_assistantSession),
-                        map: _map,
-                        chromeTop: _ownControlsTop,
-                        onClose: _closeAssistant,
-                        openFull: _assistantFull,
-                        onExtent: (extent) {
-                          _assistantExtent = extent;
-                          _onSheetExtent(extent);
-                        },
-                      ),
-                    ),
-                  ),
-                ),
             ],
           ),
         ),

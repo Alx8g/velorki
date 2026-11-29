@@ -24,6 +24,7 @@ import '../../planner/domain/planner_state.dart';
 import '../../planner/domain/route_profile.dart';
 import '../../planner/presentation/route_format.dart';
 import '../../settings/data/units.dart';
+import '../../shared/application/covering_sheets.dart';
 import '../../shared/presentation/adaptive_docking_sheet.dart';
 import '../../shared/presentation/ai_mark.dart';
 import '../../shared/presentation/docking_sheet.dart';
@@ -41,20 +42,94 @@ import 'assistant_strings.dart';
 
 export '../application/assistant_sheet_memory.dart' show AssistantMode;
 
+/// Opens the assistant over the whole app, above the shell's floating
+/// navigation bar.
+///
+/// The shell draws its bar over the tab branch's content, so a sheet opened
+/// on that branch's navigator renders underneath it. Opening on the root
+/// navigator keeps
+/// the assistant's field, examples and subscribe row visible instead, while
+/// [coverTabSheet] moves the tab's own card out from behind the modal sheet.
+///
+/// Answers the intent the assistant handed over, if any: a [LoopIntent]
+/// means a loop search is already running and the planner should show the
+/// loop sheet, a [RouteIntent] means the waypoints are on the map.
+Future<ResolvedIntent?> showAssistantSheet(
+  BuildContext context, {
+  MapController? map,
+  double chromeTop = defaultMapControlsTop,
+  bool openFull = false,
+  ValueChanged<double>? onExtent,
+}) {
+  var closing = false;
+  return coverTabSheet(
+    context,
+    () => showModalBottomSheet<ResolvedIntent?>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      // The assistant is a full-window surface with a draggable card of its
+      // own, which keeps the safe areas itself; the modal's material and drag
+      // gesture would only fight them.
+      useSafeArea: false,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      enableDrag: false,
+      // No modal width cap: sideways the card's travel is across the window,
+      // as the planner card's is.
+      constraints: const BoxConstraints(),
+      builder: (sheetContext) => _AssistantModalLayout(
+        child: AssistantSheet(
+          map: map,
+          chromeTop: chromeTop,
+          openFull: openFull,
+          onExtent: onExtent,
+          onClose: (intent) {
+            if (closing) return;
+            closing = true;
+            Navigator.of(sheetContext).pop(intent);
+          },
+        ),
+      ),
+    ),
+  );
+}
+
+/// The shell's layout at the root navigator, where the shell itself is not
+/// an ancestor: the window decides it again here, with the rail's remembered
+/// side, so the assistant turns with the shell sideways as the tabs' sheets do.
+class _AssistantModalLayout extends ConsumerWidget {
+  const _AssistantModalLayout({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => LayoutBuilder(
+    builder: (context, constraints) {
+      // In a wide window the root modal is already inside the phone column
+      // the display features leave for it; that column is the window the
+      // sheet sizes itself by, as the tab's own media is there.
+      final size = constraints.biggest;
+      final media = MediaQuery.of(context);
+      return MediaQuery(
+        data: media.copyWith(size: size),
+        child: ShellLayoutScope(
+          layout: ShellLayout.resolve(size, ref.watch(railSideProvider)),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
 /// "A hilly 60 km loop from here past the lake", as a text field; or, with a
 /// route on the map, a question about it.
 ///
-/// The AI's card, in the Plan tab's sheet slot in place of the planner's
-/// card: it rests as high as the planner's card rests, under the same bar
-/// and beside the same rail, turned with the shell sideways, and is pulled up
-/// to read a long answer. It is no modal: the map above it is the planner's
-/// map as ever, panned, zoomed and tapped as with the planner's card up.
-///
-/// It goes with [onClose]: swiped away (`null`), or with the intent that was
-/// handed over — a [LoopIntent] means a loop search is already running and
-/// the planner should show the loop sheet, a [RouteIntent] means the
-/// waypoints are on the map. Gone, it keeps what it showed: see
-/// [AssistantSheetMemory] and [RouteAdviceController].
+/// The AI's card in its modal sheet: it rests as high as the planner's card
+/// rests, and is pulled up to read a long answer. Swiped away or dismissed,
+/// it closes with `null`; with an intent handed over it closes with that
+/// intent. Gone, it keeps what it showed: see [AssistantSheetMemory] and
+/// [RouteAdviceController].
 class AssistantSheet extends ConsumerStatefulWidget {
   /// Creates the sheet.
   const AssistantSheet({
@@ -669,12 +744,26 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
     });
   }
 
+  /// A tap on the dimmed window outside the card dismisses it, as a tap on
+  /// the modal barrier would. The card inside is a full-window transparent
+  /// surface, so it is the surface rather than the barrier that gets the tap.
+  void _dismissOutside(PointerDownEvent event) {
+    final box = _sheetKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final sheet = MatrixUtils.transformRect(
+      box.getTransformTo(null),
+      Offset.zero & box.size,
+    );
+    if (!sheet.contains(event.position)) widget.onClose(null);
+  }
+
   @override
   Widget build(BuildContext context) {
-    // The tab's own: its padding counts the bar, or the rail sideways,
-    // as the planner's card's does.
+    // The modal route's media does not count the shell's bar, or the rail
+    // sideways: count them here, so the card rests where the planner's card
+    // rests and its content keeps clear of what lies under it.
     final layout = ShellLayout.of(context);
-    final geometry = SheetGeometry.of(context);
+    final geometry = SheetGeometry.overShell(MediaQuery.of(context), layout);
     final turns = shellQuarterTurns(layout);
     _length = geometry.length;
 
@@ -715,18 +804,23 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
       _revealProblem,
     );
 
-    // No barrier: outside the card, every touch is the map's, or the
-    // planner chrome's over it. The sheet below takes only its own.
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onFocusChange: (focused) {
-        if (focused != _focused) setState(() => _focused = focused);
-      },
-      child: QuarterTurnedFrame(
-        quarterTurns: turns,
-        child: Builder(
-          builder: (context) => _turnedSheet(context, geometry, turns),
+    // The surface fills the window so the card can be dragged over its own
+    // travel; the touches that land outside the card are the modal's
+    // dismissal, not the map's.
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _dismissOutside,
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (focused) {
+          if (focused != _focused) setState(() => _focused = focused);
+        },
+        child: QuarterTurnedFrame(
+          quarterTurns: turns,
+          child: Builder(
+            builder: (context) => _turnedSheet(context, geometry, turns),
+          ),
         ),
       ),
     );
@@ -778,6 +872,10 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
               initialChildSize: widget.openFull ? max : rest,
               minChildSize: rest * 0.5,
               maxChildSize: max,
+              // The modal route must not close as soon as the card reaches its
+              // lowest stop: the card's own release decides whether the drag
+              // was a dismissal, just short of which it settles back to rest.
+              shouldCloseOnMinExtent: false,
               snap: true,
               snapSizes: _snapSizesFor(rest),
               builder: (context, scrollController) => Material(
@@ -826,7 +924,11 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
                             // A drag on the content scrolls it, whatever the
                             // sheet's height: the handle moves the sheet.
                             child: !sideways
-                                ? _content(context, sideways: false)
+                                ? _content(
+                                    context,
+                                    sideways: false,
+                                    geometry: geometry,
+                                  )
                                 : Padding(
                                     padding: layout.side == RailSide.left
                                         ? EdgeInsets.only(left: end)
@@ -836,7 +938,11 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
                                       removeLeft: true,
                                       removeRight: true,
                                       child: _keptWide(
-                                        _content(context, sideways: true),
+                                        _content(
+                                          context,
+                                          sideways: true,
+                                          geometry: geometry,
+                                        ),
                                         railOnLeft: turns == 1,
                                       ),
                                     ),
@@ -875,7 +981,11 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
   );
 
   /// What the sheet holds, upright: one list, Ask in it under the field.
-  Widget _content(BuildContext context, {required bool sideways}) {
+  Widget _content(
+    BuildContext context, {
+    required bool sideways,
+    required SheetGeometry geometry,
+  }) {
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
     final state = ref.watch(assistantControllerProvider);
@@ -900,10 +1010,15 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
     // under the keyboard (the planner's search has it) nothing shows anyway.
     final keyboard = media.viewInsets.bottom > 0;
     _keepFieldOverKeyboard(_focused ? media.viewInsets.bottom : 0);
-    // Upright the bar floats over the card's end, as over the planner's
-    // card; sideways the rail is beside the content, and the home
-    // indicator under it.
-    final bottomSafe = keyboard ? 0.0 : media.padding.bottom;
+    // Upright the bar floats under the modal sheet where the planner's card
+    // has it: the content keeps the same room, so nothing sits in the band a
+    // rider reads as the navigation bar's. Sideways the rail is beside the
+    // content, and the home indicator under it.
+    final bottomSafe = keyboard
+        ? 0.0
+        : sideways
+        ? media.padding.bottom
+        : geometry.endInset;
     _coveredEnd = bottomSafe;
     // Sideways the keyboard comes up across the card, not under it: the
     // content keeps above it.

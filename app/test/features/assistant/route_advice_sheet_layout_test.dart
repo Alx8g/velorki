@@ -15,8 +15,6 @@ import 'package:velorki/features/assistant/data/ai_consent_controller.dart';
 import 'package:velorki/features/assistant/domain/ai_consent.dart';
 import 'package:velorki/features/assistant/presentation/assistant_sheet.dart';
 import 'package:velorki/features/integrations/common/data/relay_client_provider.dart';
-import 'package:velorki/features/map/presentation/map_controls.dart';
-import 'package:velorki/features/map/presentation/shared_map_host.dart';
 import 'package:velorki/features/planner/application/planner_controller.dart';
 import 'package:velorki/features/planner/domain/route_profile.dart';
 import 'package:velorki/features/planner/domain/routing_options.dart';
@@ -24,18 +22,18 @@ import 'package:velorki/features/planner/domain/saved_route.dart';
 import 'package:velorki/features/planner/domain/waypoint.dart';
 import 'package:velorki/features/planner/presentation/planner_screen.dart';
 import 'package:velorki/features/shared/presentation/ai_mark.dart';
-import 'package:velorki/features/search/presentation/search_field.dart';
 import 'package:velorki/features/shared/presentation/docking_sheet.dart';
 import 'package:velorki/features/shared/presentation/floating_bar.dart';
 import 'package:velorki/features/shared/presentation/stat_tile.dart';
+import 'package:velorki/features/subscription/data/subscription_service.dart';
 import 'package:velorki_api/velorki_api.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
 import '../../support/app.dart';
 import '../integrations/support/fakes.dart';
-import '../planner/support/fakes.dart' show TestMapController;
 import '../planner/support/pump.dart' show TestMapView;
 import '../recording/support/pump.dart';
+import '../subscription/support/fake_subscription_service.dart';
 import 'support/fakes.dart';
 
 const LatLng _start = LatLng(48, 11);
@@ -169,6 +167,9 @@ Future<FakeRelayClient> _app(WidgetTester tester, Size size) async {
     expectTextFits: false,
     extraOverrides: [
       relayClientProvider.overrideWithValue(relay),
+      subscriptionServiceProvider.overrideWithValue(
+        FakeSubscriptionService(offering: defaultOffering),
+      ),
       routeDigestServiceProvider.overrideWithValue(
         FakeRouteDigestService(digest: _digest),
       ),
@@ -229,8 +230,15 @@ void main() {
 
     await _open(tester);
     final sheet = tester.getRect(_surface);
+    expect(find.byType(BottomSheet), findsOneWidget);
     expect(sheet.top, closeTo(card.top, 1));
     expect(sheet.bottom, closeTo(_upright.height, 1));
+    // The planner's card is lowered out from behind the modal card: no
+    // second sheet peeks out over its edge.
+    expect(
+      tester.getRect(find.byType(DockingSheetShell)).top,
+      greaterThan(card.top + 200),
+    );
 
     // At rest the field and Ask under it are in view, above the floating
     // bar, which lies over the card's end as over the planner's card.
@@ -260,6 +268,32 @@ void main() {
       100,
       scrollable: _inSheet(find.byType(Scrollable)).first,
     );
+    expect(tester.takeException(), isNull);
+
+    await _dismiss(tester);
+    expect(tester.getRect(find.byType(DockingSheetShell)), card);
+  });
+
+  testWidgets('without Plus the field, examples and Subscribe are visible '
+      'above the floating navigation bar', (tester) async {
+    await _app(tester, _upright);
+    _container(tester).read(plusEntitledProvider.notifier).value = false;
+    await tester.pumpAndSettle();
+
+    await _open(tester);
+    expect(find.byType(BottomSheet), findsOneWidget);
+    final sheet = tester.getRect(_surface);
+    final field = tester.getRect(_inSheet(find.byType(TextField)));
+    final examples = tester.getRect(
+      _inSheet(find.text(l10n.assistantExamples.toUpperCase())),
+    );
+    final subscribe = tester.getRect(
+      _inSheet(find.widgetWithText(FilledButton, l10n.plusSubscribe)),
+    );
+    for (final rect in [field, examples, subscribe]) {
+      expect(sheet.contains(rect.center), isTrue);
+      expect(rect.bottom, lessThanOrEqualTo(_upright.height - _barInset));
+    }
     expect(tester.takeException(), isNull);
   });
 
@@ -349,7 +383,9 @@ void main() {
     );
 
     await _open(tester);
-    expect(planCard(tester), atRest);
+    // The modal assistant lowers the planner's card behind it, and closing
+    // brings the same resting card back.
+    expect(planCard(tester).top, greaterThan(atRest.top + 100));
     await _dismiss(tester);
     expect(planCard(tester), atRest);
   });
@@ -698,98 +734,73 @@ void main() {
     expect(tester.getRect(_surface).top, closeTo(rest.top, 1));
   });
 
-  testWidgets('the keyboard of the planner\'s search, above the card, leaves '
-      'the card where it is, under the keyboard', (tester) async {
+  testWidgets('a touch outside the card dismisses the modal, and the '
+      'planner\'s card comes back where it was', (tester) async {
     await _app(tester, _upright);
+    final card = tester.getRect(find.byType(DockingSheetShell));
     await _open(tester);
-    final rest = tester.getRect(_surface);
-    final search = find.descendant(
-      of: find.byType(SearchField),
-      matching: find.byType(TextField),
-    );
-    await tester.tap(search);
-    await tester.pump();
-    tester.view.viewInsets = const FakeViewPadding(bottom: 336.0 * 3);
+    final sheet = tester.getRect(_surface);
+    expect(find.byType(BottomSheet), findsOneWidget);
+
+    await tester.tapAt(Offset(_upright.width / 2, sheet.top - 100));
     await tester.pumpAndSettle();
-    expect(tester.getRect(_surface), rest);
-    expect(find.byType(AssistantSheet), findsOneWidget);
-    tester.view.resetViewInsets();
-    await tester.pumpAndSettle();
-    expect(tester.getRect(_surface), rest);
+    expect(find.byType(AssistantSheet), findsNothing);
+    expect(tester.getRect(find.byType(DockingSheetShell)), card);
+    expect(tester.takeException(), isNull);
   });
 
   for (final side in <RailSide?>[null, RailSide.right]) {
     final size = side == null ? _upright : _sideways;
     final name = side == null ? 'upright' : 'sideways';
-    testWidgets('$name: with the AI card up the map beside it is the map: '
-        'no barrier, a drag and a pinch reach the map, a tap puts a waypoint '
-        'there as with the planner\'s card, and back closes the card onto '
-        'the planner\'s card as it was', (tester) async {
+    testWidgets('$name: the assistant is a modal over the shell: nothing '
+        'under it takes a touch, and back closes it onto the planner as it '
+        'was', (tester) async {
       if (side != null) _railOn(tester, side);
       await _app(tester, size);
-      final container = _container(tester);
-      final map =
-          container.read(sharedMapControllerProvider)! as TestMapController;
+      final view = tester.renderObject(find.byType(TestMapView));
       final card = tester.getRect(find.byType(DockingSheetShell));
 
       await _open(tester);
+      expect(find.byType(BottomSheet), findsOneWidget);
       final sheet = tester.getRect(_surface);
-      // The planner's card is still there, under the AI's, as it was.
-      expect(tester.getRect(find.byType(DockingSheetShell)), card);
-      expect(find.byType(BottomSheet), findsNothing);
-      // A point of the map clear of the card, the chrome and the column.
-      final at = side == null
-          ? Offset(size.width / 3, sheet.top - 120)
-          : Offset(sheet.left - 150, size.height / 2 + 40);
-      final view = tester.renderObject(find.byType(TestMapView));
-      bool reachesMap(Offset point) =>
-          tester.hitTestOnBinding(point).path.any((e) => e.target == view);
-      expect(reachesMap(at), isTrue, reason: 'nothing over the map');
-
-      // A drag pans, two fingers pinch.
-      await tester.dragFrom(at, const Offset(0, 80));
-      await tester.pumpAndSettle();
-      expect(map.dragged.dy, greaterThan(70));
-      final a = await tester.startGesture(at - const Offset(30, 0));
-      final b = await tester.startGesture(at + const Offset(30, 0));
-      await a.moveBy(const Offset(-40, 0));
-      await b.moveBy(const Offset(40, 0));
-      await a.up();
-      await b.up();
-      await tester.pumpAndSettle();
-      expect(map.mostFingers, 2);
-      expect(tester.getRect(_surface), sheet);
-
-      // A tap puts a waypoint, the card stays.
-      map.tapsAreTaps = true;
-      await tester.tapAt(at);
-      await tester.pumpAndSettle();
-      expect(container.read(plannerControllerProvider).waypoints, hasLength(3));
-      expect(find.byType(AssistantSheet), findsOneWidget);
-      expect(tester.getRect(_surface), sheet);
-
-      // Upright the control column stands above the card, and takes its
-      // taps; sideways it lies under the card at rest, as under the
-      // planner's.
       if (side == null) {
-        final column = tester.getRect(find.byType(MapControls));
-        expect(column.bottom, lessThan(sheet.top));
-        final button = tester.renderObject(find.byType(MapControls));
+        // Upright the planner's card is lowered out from behind the modal.
         expect(
-          tester
-              .hitTestOnBinding(column.center)
-              .path
-              .any((e) => e.target == button || _inside(e.target, button)),
-          isTrue,
+          tester.getRect(find.byType(DockingSheetShell)).top,
+          greaterThan(card.top + 200),
         );
       }
 
-      // Back closes it, onto the planner's card as it was.
+      // A point clear of the assistant card does not reach the map: the
+      // modal's transparent outside surface is there, not the tab below.
+      final at = side == null
+          ? Offset(size.width / 3, sheet.top - 120)
+          : Offset(sheet.left - 150, size.height / 2 + 40);
+      expect(
+        tester.hitTestOnBinding(at).path.any((e) => e.target == view),
+        isFalse,
+      );
+
+      // Nor does a point over the planner's card reach that card through
+      // the assistant's.
+      final overPlanner = switch (side) {
+        null => Offset(size.width / 2, card.center.dy),
+        RailSide.right => Offset(card.left + 40, size.height / 2),
+        RailSide.left => Offset(card.right - 40, size.height / 2),
+      };
+      final planBox = tester.renderObject(find.byType(DockingSheetShell));
+      expect(
+        tester
+            .hitTestOnBinding(overPlanner)
+            .path
+            .any((e) => e.target == planBox || _inside(e.target, planBox)),
+        isFalse,
+      );
+
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(find.byType(AssistantSheet), findsNothing);
       expect(tester.getRect(find.byType(DockingSheetShell)), card);
-      // And the next back is the app's again.
       expect(
         Navigator.of(tester.element(find.byType(PlannerScreen))).canPop(),
         isFalse,
@@ -1016,129 +1027,74 @@ void main() {
   for (final side in <RailSide?>[null, RailSide.right, RailSide.left]) {
     final size = side == null ? _upright : _sideways;
     final name = side == null ? 'upright' : 'sideways, rail ${side.name}';
-    testWidgets('$name: the AI card slides in over the planner\'s card, '
-        'which stays where it is, takes the touches over it, and slides back '
-        'out; let go on its way down it goes on from there; the map stays '
-        'the map all the while', (tester) async {
+    testWidgets('$name: the AI card slides in as a modal, takes the '
+        'touches over the planner\'s card, slides back out, and a swipe '
+        'away dismisses it', (tester) async {
       if (side != null) _railOn(tester, side);
       await _app(tester, size);
-      final view = tester.renderObject(find.byType(TestMapView));
+      final planRect = tester.getRect(find.byType(DockingSheetShell));
       // How far a box reaches out from the sheets' end of the screen.
       double reach(Rect r) => switch (side) {
         null => size.height - r.top,
         RailSide.right => size.width - r.left,
         RailSide.left => r.right,
       };
-      final planRect = tester.getRect(find.byType(DockingSheetShell));
       final plan = reach(planRect);
-      final mapAt = side == null
-          ? Offset(size.width / 3, planRect.top - 150)
-          : side == RailSide.right
-          ? Offset(planRect.left - 150, size.height / 2 + 40)
-          : Offset(planRect.right + 150, size.height / 2 + 40);
-      bool reachesMap() =>
-          tester.hitTestOnBinding(mapAt).path.any((e) => e.target == view);
-      Finder planCard() => find.byType(DockingSheetShell);
-      // Whether a touch at [point] goes to what [finder] finds.
-      bool hits(Offset point, Finder finder) {
-        final box = tester.renderObject(finder);
-        return tester
-            .hitTestOnBinding(point)
-            .path
-            .any((e) => e.target == box || _inside(e.target, box));
-      }
-
-      // A point 40 dp inside the AI card's leading edge, along its travel.
-      Offset insideAi() {
-        final r = tester.getRect(_surface);
-        return switch (side) {
-          null => Offset(r.center.dx, r.top + 40),
-          RailSide.right => Offset(r.left + 40, r.center.dy),
-          RailSide.left => Offset(r.right - 40, r.center.dy),
-        };
-      }
-
-      void expectAiOnTop(String when) {
-        final point = insideAi();
-        expect(
-          tester.getRect(planCard()).contains(point),
-          isTrue,
-          reason: '$when: the point is over the planner\'s card too',
-        );
-        expect(hits(point, _surface), isTrue, reason: when);
-        expect(hits(point, planCard()), isFalse, reason: when);
-      }
 
       await tester.tap(
         find.widgetWithText(LabeledIconButton, l10n.assistantAction),
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
-      // Half way: the AI card on its way in over the planner's, which has
-      // not moved.
-      final aiMid = reach(tester.getRect(_surface));
-      expect(aiMid, inExclusiveRange(1, plan - 1));
-      expect(tester.getRect(planCard()), planRect);
-      expectAiOnTop('sliding in');
-      expect(reachesMap(), isTrue);
+      // On its way in it is already the modal sheet above the shell.
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(reach(tester.getRect(_surface)), lessThan(plan + 1));
       await tester.pumpAndSettle();
-      final rest = reach(tester.getRect(_surface));
-      expect(rest, closeTo(plan, 0.5));
-      expect(tester.getRect(planCard()), planRect);
-      expectAiOnTop('in');
+      expect(reach(tester.getRect(_surface)), closeTo(plan, 0.5));
+      if (side == null) {
+        expect(
+          tester.getRect(find.byType(DockingSheetShell)).top,
+          greaterThan(planRect.top + 200),
+        );
+      }
 
-      // Back: out the way it came, the planner's card where it was all
-      // along, and its own again as soon as the AI's card goes.
+      // A point well inside the assistant card hits it, not the planner's
+      // card under it.
+      final r = tester.getRect(_surface);
+      final point = switch (side) {
+        null => Offset(r.center.dx, r.top + 40),
+        RailSide.right => Offset(r.left + 40, r.center.dy),
+        RailSide.left => Offset(r.right - 40, r.center.dy),
+      };
+      final surface = tester.renderObject(_surface);
+      final planBox = tester.renderObject(find.byType(DockingSheetShell));
+      final path = tester.hitTestOnBinding(point).path;
+      expect(
+        path.any((e) => e.target == surface || _inside(e.target, surface)),
+        isTrue,
+      );
+      expect(
+        path.any((e) => e.target == planBox || _inside(e.target, planBox)),
+        isFalse,
+      );
+
+      // Back slides it away and hands the shell's sheet back its place.
       await tester.binding.handlePopRoute();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
-      expect(reach(tester.getRect(_surface)), inExclusiveRange(-60, rest - 1));
-      expect(tester.getRect(planCard()), planRect);
-      final uncovered = switch (side) {
-        null => Offset(size.width / 2, planRect.top + 30),
-        RailSide.right => Offset(planRect.left + 30, size.height / 2),
-        RailSide.left => Offset(planRect.right - 30, size.height / 2),
-      };
-      expect(hits(uncovered, planCard()), isTrue);
-      expect(reachesMap(), isTrue);
+      expect(find.byType(AssistantSheet), findsOneWidget);
       await tester.pumpAndSettle();
       expect(find.byType(AssistantSheet), findsNothing);
       expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
 
-      // Pulled down by the handle and let go, it goes on from where the
-      // finger left it, never back up first.
-      await tester.tap(
-        find.widgetWithText(LabeledIconButton, l10n.assistantAction),
-      );
-      await tester.pumpAndSettle();
-      final handle = find.descendant(
-        of: _surface,
-        matching: find.byType(SheetHandle),
-      );
+      // A swipe away by the handle closes it too.
+      await _open(tester);
       final inward = switch (side) {
         null => const Offset(0, 1),
         RailSide.right => const Offset(1, 0),
         RailSide.left => const Offset(-1, 0),
       };
-      final gesture = await tester.startGesture(tester.getCenter(handle));
-      for (var i = 0; i < 10; i++) {
-        await gesture.moveBy(inward * 16);
-        await tester.pump(const Duration(milliseconds: 16));
-      }
-      final letGo = reach(tester.getRect(_surface));
-      expect(letGo, lessThan(rest - 100));
-      await gesture.up();
-      var last = letGo;
-      for (var i = 0; i < 20; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-        if (find.byType(AssistantSheet).evaluate().isEmpty) break;
-        final now = reach(tester.getRect(_surface));
-        expect(now, lessThanOrEqualTo(last + 0.5), reason: 'frame $i');
-        last = now;
-      }
-      expect(last, lessThan(letGo));
-      await tester.pumpAndSettle();
-      expect(find.byType(AssistantSheet), findsNothing);
+      await _dismiss(tester, towards: inward);
       expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
       expect(tester.takeException(), isNull);
     });
@@ -1149,8 +1105,8 @@ void main() {
     final name = side == null ? 'upright' : 'sideways';
     for (final at in ['rest', 'between', 'full']) {
       testWidgets('$name, the planner\'s card at $at: the AI card opens over '
-          'all of it, at one of its own stops, and closing leaves the '
-          'planner\'s card where it was', (tester) async {
+          'all of it, at one of its own stops, and closing brings the '
+          'planner\'s card back where it was', (tester) async {
         if (side != null) _railOn(tester, side);
         await _app(tester, size);
         // How far a box reaches out from the sheets' end of the screen.
@@ -1185,24 +1141,31 @@ void main() {
           ai,
           closeTo(at == 'rest' ? rest * length : sheetMaxExtent * length, 0.5),
         );
-        expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
-        // Nothing of the planner's card is left to tap just beyond the AI
-        // card's top edge: the map is there over a card at rest.
-        final view = tester.renderObject(find.byType(TestMapView));
+        if (side == null) {
+          // Upright the modal lowers the planner's card out from behind it.
+          expect(
+            tester.getRect(find.byType(DockingSheetShell)).top,
+            greaterThan(planRect.top + 100),
+          );
+        } else {
+          expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
+        }
+        // Nothing beyond the AI card's leading edge reaches the shell: the
+        // modal's outside surface takes the touch, whether the map or the
+        // planner's card is there underneath.
         final beyond = switch (side) {
           null => Offset(size.width / 3, size.height - ai - 4),
           RailSide.right => Offset(size.width - ai - 4, size.height / 2 + 40),
           RailSide.left => Offset(ai + 4, size.height / 2 + 40),
         };
         final path = tester.hitTestOnBinding(beyond).path;
+        final view = tester.renderObject(find.byType(TestMapView));
         final card = tester.renderObject(find.byType(DockingSheetShell));
         expect(
           path.any((e) => e.target == card || _inside(e.target, card)),
           isFalse,
         );
-        if (at == 'rest') {
-          expect(path.any((e) => e.target == view), isTrue);
-        }
+        expect(path.any((e) => e.target == view), isFalse);
 
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
