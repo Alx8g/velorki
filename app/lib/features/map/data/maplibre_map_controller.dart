@@ -548,7 +548,10 @@ abstract class MapLibreStyleOps {
 
   /// Replaces the data of an existing GeoJSON source. This is the cheap call
   /// routes and waypoints are built on: one message however long the line.
-  Future<void> setGeoJsonSource(String sourceId, Map<String, dynamic> geojson);
+  ///
+  /// `false` when the platform answered in a way [tolerateMapGone] had to
+  /// swallow, so the data did not necessarily reach the style.
+  Future<bool> setGeoJsonSource(String sourceId, Map<String, dynamic> geojson);
 
   /// Creates a non-GeoJSON source; for Velorki that is only the CyclOSM
   /// raster tiles.
@@ -643,7 +646,8 @@ abstract class MapLibreStyleOps {
 }
 
 /// Completes [op] as if it had succeeded when the platform says there was
-/// nothing to do.
+/// nothing to do: `true` when [op] completed, `false` when its answer was
+/// tolerated.
 ///
 /// These answers mean exactly that: `MAP_NOT_READY` and `STYLE_NOT_READY`,
 /// when the view or its style is gone or not yet loaded under the map (a
@@ -655,7 +659,7 @@ abstract class MapLibreStyleOps {
 /// source or layer the adapter had written off.
 /// All used to surface as unhandled exceptions from fire-and-forget calls
 /// and take an integration test down; none is worth reporting.
-Future<void> tolerateMapGone(
+Future<bool> tolerateMapGone(
   Future<void> Function() op, [
   String what = 'write',
 ]) async {
@@ -664,8 +668,9 @@ Future<void> tolerateMapGone(
   final write = MapDrawn.writing(what);
   try {
     await op();
+    return true;
   } on MissingPluginException {
-    return;
+    return false;
   } on PlatformException catch (e) {
     if (const <String>{
       'MAP_NOT_READY',
@@ -674,14 +679,14 @@ Future<void> tolerateMapGone(
       'LAYER_ALREADY_EXISTS',
       'SOURCE_ALREADY_EXISTS',
     }.contains(e.code)) {
-      return;
+      return false;
     }
-    if ((e.message ?? '').contains('already exists')) return;
+    if ((e.message ?? '').contains('already exists')) return false;
     // A source or layer the style no longer has: the style is on its way
     // out under us, and the style-loaded callback that follows replays
     // everything onto the new one. (The adapter's own not-found handling
     // still matters for the fakes that stand in for the plugin.)
-    if (isStyleGoneError(e)) return;
+    if (isStyleGoneError(e)) return false;
     rethrow;
   } finally {
     MapDrawn.changed(write);
@@ -753,7 +758,7 @@ class PluginMapLibreStyleOps implements MapLibreStyleOps {
   );
 
   @override
-  Future<void> setGeoJsonSource(
+  Future<bool> setGeoJsonSource(
     String sourceId,
     Map<String, dynamic> geojson,
   ) => tolerateMapGone(
@@ -1090,7 +1095,12 @@ class MaplibreMapControllerAdapter implements MapController {
   Object? _renderedTrackSeries;
   int _renderedTrackLength = 0;
   final Map<int, LiveTrackPart> _renderedTrackParts = <int, LiveTrackPart>{};
-  final Set<int> _trackPartLevelsInStyle = <int>{};
+  // Bottom to top in the style: each new part goes directly under the tail,
+  // over the parts already there. The first is the anchor the routes that stay
+  // under the recording are put under, so none can slip between the tail and
+  // a committed part.
+  final List<int> _trackPartLevelsInStyle = <int>[];
+  int _styleEpoch = 0;
   // The wind on the planned route, replayed after a style reload.
   List<WindSegment> _routeWind = const <WindSegment>[];
   // The rain or the gradient on the planned route, the same.
@@ -1197,6 +1207,7 @@ class MaplibreMapControllerAdapter implements MapController {
 
   Future<void> _attachToStyleNow() async {
     if (_disposed) return;
+    final styleEpoch = ++_styleEpoch;
     _attached = false;
     _coneRegistered = false;
     _routeLines.clear();
@@ -1402,12 +1413,12 @@ class MaplibreMapControllerAdapter implements MapController {
 
     _attached = true;
     await _refreshVisibleBounds();
-    await _replay();
+    await _replay(styleEpoch);
   }
 
   /// Re-applies the cached waypoints, track and route lines after a style
   /// load dropped every source.
-  Future<void> _replay() async {
+  Future<void> _replay(int styleEpoch) async {
     // Not waited for: an old frame's swap may still hold the weather's turn.
     if (_weatherWanted.isNotEmpty) {
       unawaited(setWeatherLayers(_weatherWanted));
@@ -1423,7 +1434,11 @@ class MaplibreMapControllerAdapter implements MapController {
     }
     if (_routeCursor != null) await setRouteCursor(_routeCursor);
     if (_track.isNotEmpty || _trackSegments.isNotEmpty) {
-      await _writeDesiredTrack();
+      if (_reattaching) {
+        await _writeDesiredTrack(styleEpoch: styleEpoch);
+      } else {
+        await _queuedTrackWrite();
+      }
     }
     if (_routeWind.isNotEmpty) await setRouteWind(_routeWind);
     if (_routeColours.isNotEmpty) await setRouteColours(_routeColours);
@@ -1899,13 +1914,16 @@ class MaplibreMapControllerAdapter implements MapController {
   ) async {
     await _ops.addGeoJsonSource(sourceId, data);
     // Under the wind on the route, the puck and the markers; an alternative
-    // also under the track and, since every chosen route sits above the
+    // also under the whole track and, since every chosen route sits above the
     // track, under the chosen route, whatever order they arrive in. A ride
     // page draws the route it followed that way, so the ridden track stays
-    // the subject.
+    // the subject. With committed parts present the bottom one is the anchor:
+    // inserting under the tail alone would put a later route over those parts.
     final below =
         style == RouteLineStyle.alternative || style == RouteLineStyle.original
-        ? MapLayerIds.trackLayer
+        ? (_trackPartLevelsInStyle.isEmpty
+              ? MapLayerIds.trackLayer
+              : MapLayerIds.trackPartLayer(_trackPartLevelsInStyle.first))
         : MapLayerIds.routeWindLayer;
     // A dark casing under the line keeps any accent readable on any map
     // style: lime on a green park, orange on a yellow road.
@@ -2105,7 +2123,7 @@ class MaplibreMapControllerAdapter implements MapController {
     for (final entry in _baseLayerProperties().entries) {
       await _ops.setLayerProperties(entry.key, entry.value);
     }
-    for (final level in _trackPartLevelsInStyle) {
+    for (final level in List<int>.of(_trackPartLevelsInStyle)) {
       await _ops.setLayerProperties(
         MapLayerIds.trackPartLayer(level),
         _trackPartProperties(),
@@ -2619,24 +2637,36 @@ class MaplibreMapControllerAdapter implements MapController {
   /// `sourceNotFound` (a look change tears the old style down before the
   /// style-loaded callback arrives). That is the same situation as the
   /// missing-source check above, so it is answered the same way: rebuild
-  /// and let the replay draw everything.
-  Future<void> _writeBaseSource(
+  /// and let the replay draw everything. A write the plugin wrapper swallowed
+  /// only answers `false`: the style-loaded callback owns that rebuild.
+  Future<bool> _writeBaseSource(
     String sourceId,
-    Map<String, dynamic> data,
-  ) async {
+    Map<String, dynamic> data, {
+    int? styleEpoch,
+  }) async {
+    bool current() => styleEpoch == null || _styleWriteCurrent(styleEpoch);
+    if (!current()) return false;
+    var applied = false;
+    var styleGone = false;
     try {
-      await _ops.setGeoJsonSource(sourceId, data);
+      applied = await _ops.setGeoJsonSource(sourceId, data);
     } on PlatformException catch (e) {
       if (!isStyleGoneError(e)) rethrow;
-      if (_reattaching || _disposed) return;
-      _reattaching = true;
-      try {
-        await attachToStyle();
-      } finally {
-        _reattaching = false;
-      }
+      styleGone = true;
     }
+    if (!current()) return false;
+    if (applied) return true;
+    if (!styleGone || _reattaching || _disposed) return false;
+    _reattaching = true;
+    try {
+      await attachToStyle();
+    } finally {
+      _reattaching = false;
+    }
+    return false;
   }
+
+  bool _styleWriteCurrent(int epoch) => !_disposed && epoch == _styleEpoch;
 
   @override
   Future<void> setTrackLine(List<LatLng> points) {
@@ -2673,9 +2703,12 @@ class MaplibreMapControllerAdapter implements MapController {
     return next;
   }
 
-  Future<void> _writeDesiredTrack() async {
+  Future<void> _writeDesiredTrack({int? styleEpoch}) async {
     if (!_attached || _disposed) return;
-    if (await _hasSource(MapLayerIds.trackSource) == false) {
+    final epoch = styleEpoch ?? _styleEpoch;
+    final hasTrackSource = await _hasSource(MapLayerIds.trackSource);
+    if (!_styleWriteCurrent(epoch)) return;
+    if (hasTrackSource == false) {
       // The style dropped our sources without a style-loaded callback. The
       // replay inside the rebuild writes the track directly rather than
       // queueing behind this very write, which would never finish.
@@ -2689,27 +2722,32 @@ class MaplibreMapControllerAdapter implements MapController {
       return;
     }
     if (_trackSegments.isNotEmpty) {
-      await _removeTrackPartLevels();
+      if (!await _removeTrackPartLevels(epoch)) return;
+      if (!_styleWriteCurrent(epoch)) return;
       _renderedTrackSeries = null;
       _renderedTrackLength = 0;
       _renderedTrackParts.clear();
       await _setTrackColoured(true);
+      if (!_styleWriteCurrent(epoch)) return;
       await _writeBaseSource(
         MapLayerIds.trackSource,
         trackSegmentsFeatureCollection(_trackSegments),
+        styleEpoch: epoch,
       );
       return;
     }
-    await _writeTrackLine();
+    await _writeTrackLine(epoch);
   }
 
   /// Writes the plain live line: immutable power-of-two parts for what is
   /// committed, only the short tail again for an ordinary fix.
-  Future<void> _writeTrackLine() async {
+  Future<void> _writeTrackLine(int epoch) async {
+    if (!_styleWriteCurrent(epoch)) return;
     final track = _track;
     var replaced = false;
     if (_renderedTrackSeries != track.series) {
-      await _removeTrackPartLevels();
+      if (!await _removeTrackPartLevels(epoch)) return;
+      if (!_styleWriteCurrent(epoch)) return;
       _renderedTrackParts.clear();
       _renderedTrackSeries = track.series;
       _renderedTrackLength = 0;
@@ -2717,6 +2755,7 @@ class MaplibreMapControllerAdapter implements MapController {
     }
     if (!replaced && _renderedTrackLength == track.length) return;
     await _setTrackColoured(false);
+    if (!_styleWriteCurrent(epoch)) return;
     final layout = LiveTrackLayout.forPointCount(track.length);
     final levels = <int>{
       ..._renderedTrackParts.keys,
@@ -2729,13 +2768,17 @@ class MaplibreMapControllerAdapter implements MapController {
     for (final level in levels) {
       final part = layout.parts[level];
       if (part == null || part == _renderedTrackParts[level]) continue;
-      await _ensureTrackPartLevel(level);
-      await _writeBaseSource(
+      if (!await _ensureTrackPartLevel(level, epoch)) return;
+      if (!_styleWriteCurrent(epoch)) return;
+      final applied = await _writeBaseSource(
         MapLayerIds.trackPartSource(level),
         lineFeatureCollection(
           _trackRange(track, part.pointStart, part.pointEnd),
         ),
+        styleEpoch: epoch,
       );
+      if (!_styleWriteCurrent(epoch)) return;
+      if (!applied) return;
       _renderedTrackParts[level] = part;
     }
     // A bit that disappeared in the promotion is only cleared once its
@@ -2747,17 +2790,23 @@ class MaplibreMapControllerAdapter implements MapController {
           !_renderedTrackParts.containsKey(level)) {
         continue;
       }
-      await _writeBaseSource(
+      final applied = await _writeBaseSource(
         MapLayerIds.trackPartSource(level),
         emptyFeatureCollection(),
+        styleEpoch: epoch,
       );
+      if (!_styleWriteCurrent(epoch)) return;
+      if (!applied) return;
       _renderedTrackParts.remove(level);
     }
 
-    await _writeBaseSource(
+    final applied = await _writeBaseSource(
       MapLayerIds.trackSource,
       lineFeatureCollection(_trackRange(track, layout.tailStart, track.length)),
+      styleEpoch: epoch,
     );
+    if (!_styleWriteCurrent(epoch)) return;
+    if (!applied) return;
     _renderedTrackLength = track.length;
   }
 
@@ -2767,10 +2816,12 @@ class MaplibreMapControllerAdapter implements MapController {
     }
   }
 
-  Future<void> _ensureTrackPartLevel(int level) async {
-    if (_trackPartLevelsInStyle.contains(level)) return;
+  Future<bool> _ensureTrackPartLevel(int level, int epoch) async {
+    if (!_styleWriteCurrent(epoch)) return false;
+    if (_trackPartLevelsInStyle.contains(level)) return true;
     final source = MapLayerIds.trackPartSource(level);
     await _ops.addGeoJsonSource(source, emptyFeatureCollection());
+    if (!_styleWriteCurrent(epoch)) return false;
     // With the track itself: under its tail, so a followed route keeps the
     // order it has against the rest of the recording. Inserting here also
     // keeps every part above an alternative route, as the plain track is.
@@ -2783,25 +2834,31 @@ class MaplibreMapControllerAdapter implements MapController {
       belowLayerId: MapLayerIds.trackLayer,
       enableInteraction: false,
     );
+    if (!_styleWriteCurrent(epoch)) return false;
     _trackPartLevelsInStyle.add(level);
+    return true;
   }
 
   /// Takes every committed live-line part off the map, for a replacement, a
   /// finished ride drawn as speed segments, or a clear.
-  Future<void> _removeTrackPartLevels() async {
+  Future<bool> _removeTrackPartLevels(int epoch) async {
     for (final level in List<int>.of(_trackPartLevelsInStyle)) {
+      if (!_styleWriteCurrent(epoch)) return false;
       try {
         await _ops.removeLayer(MapLayerIds.trackPartLayer(level));
       } on PlatformException catch (e) {
         if (!isStyleGoneError(e)) rethrow;
       }
+      if (!_styleWriteCurrent(epoch)) return false;
       try {
         await _ops.removeSource(MapLayerIds.trackPartSource(level));
       } on PlatformException catch (e) {
         if (!isStyleGoneError(e)) rethrow;
       }
+      if (!_styleWriteCurrent(epoch)) return false;
       _trackPartLevelsInStyle.remove(level);
     }
+    return _styleWriteCurrent(epoch);
   }
 
   @override
@@ -3924,6 +3981,7 @@ class MaplibreMapControllerAdapter implements MapController {
   /// by the widget that owns it.
   void dispose() {
     _disposed = true;
+    _styleEpoch++;
     MapDrawn.routeLinesOn(this, const <int>[]);
     _puckWalk?.cancel();
     _puckWalk = null;

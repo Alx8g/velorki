@@ -9,6 +9,32 @@ void main() {
     expect(layout.tailStart, 0);
   });
 
+  test('seam boundaries pin the exact part and tail slices', () {
+    for (final pointCount in <int>[0, 1]) {
+      final layout = LiveTrackLayout.forPointCount(pointCount);
+      expect(layout.parts, isEmpty, reason: '$pointCount points');
+      expect(layout.tailStart, 0, reason: '$pointCount points');
+      expect(pointCount - layout.tailStart, pointCount, reason: '$pointCount');
+    }
+
+    const tailLengths = <int, int>{32: 1, 33: 2, 34: 3};
+    for (final pointCount in <int>[32, 33, 34]) {
+      final layout = LiveTrackLayout.forPointCount(pointCount);
+      final part = layout.parts[0]!;
+      expect(layout.parts, hasLength(1), reason: '$pointCount points');
+      expect(part.startUnit, 0, reason: '$pointCount points');
+      expect(part.endUnit, 1, reason: '$pointCount points');
+      expect(part.pointStart, 0, reason: '$pointCount points');
+      expect(part.pointEnd, 32, reason: '$pointCount points');
+      expect(layout.tailStart, 31, reason: '$pointCount points');
+      expect(
+        pointCount - layout.tailStart,
+        tailLengths[pointCount],
+        reason: '$pointCount points',
+      );
+    }
+  });
+
   test('full units become power-of-two parts with one shared seam point', () {
     final layout = LiveTrackLayout.forPointCount(liveTrackChunkPoints * 3 + 5);
 

@@ -94,7 +94,8 @@ class RecordingStyleOps implements MapLibreStyleOps {
   /// The sources that currently exist, in creation order.
   final List<String> sourceIds = <String>[];
 
-  /// The layers that currently exist, in creation order.
+  /// The layers that currently exist, bottom to top as [belowLayerId] put
+  /// them.
   final List<String> layerIds = <String>[];
 
   /// Answers [getSourceIds] hands out before falling back to [sourceIds];
@@ -122,6 +123,16 @@ class RecordingStyleOps implements MapLibreStyleOps {
 
   /// When set, every [addImage] waits for it: glyphs still being drawn.
   Completer<void>? addImageGate;
+
+  /// When set, the next [addGeoJsonSource] waits for it, then clears it.
+  Completer<void>? nextAddGeoJsonSourceGate;
+
+  /// When set, the next [setGeoJsonSource] waits for it, then clears it.
+  Completer<void>? nextSetGeoJsonSourceGate;
+
+  /// When set, the next [setGeoJsonSource] answers it instead of applying the
+  /// write, as the plugin wrapper does when it swallowed a map-gone error.
+  bool? nextSetGeoJsonSourceApplied;
 
   /// How often [getVisibleRegion] was asked.
   int getVisibleRegionCount = 0;
@@ -247,6 +258,9 @@ class RecordingStyleOps implements MapLibreStyleOps {
     String sourceId,
     Map<String, dynamic> geojson,
   ) async {
+    final gate = nextAddGeoJsonSourceGate;
+    nextAddGeoJsonSourceGate = null;
+    if (gate != null) await gate.future;
     sourceIds.add(sourceId);
     calls.add(
       RecordedStyleCall('addGeoJsonSource', id: sourceId, geojson: geojson),
@@ -254,19 +268,26 @@ class RecordingStyleOps implements MapLibreStyleOps {
   }
 
   @override
-  Future<void> setGeoJsonSource(
+  Future<bool> setGeoJsonSource(
     String sourceId,
     Map<String, dynamic> geojson,
   ) async {
+    final gate = nextSetGeoJsonSourceGate;
+    nextSetGeoJsonSourceGate = null;
+    if (gate != null) await gate.future;
     if (strictSources && !sourceIds.contains(sourceId)) {
       throw PlatformException(
         code: 'SOURCE_NOT_FOUND',
         message: "Source '$sourceId' does not exist in the current style.",
       );
     }
+    final applied = nextSetGeoJsonSourceApplied;
+    nextSetGeoJsonSourceApplied = null;
+    if (applied == false) return false;
     calls.add(
       RecordedStyleCall('setGeoJsonSource', id: sourceId, geojson: geojson),
     );
+    return true;
   }
 
   @override
@@ -311,7 +332,12 @@ class RecordingStyleOps implements MapLibreStyleOps {
     Object? filter,
     double? minzoom,
   }) async {
-    layerIds.add(layerId);
+    final below = belowLayerId == null ? -1 : layerIds.indexOf(belowLayerId);
+    if (below < 0) {
+      layerIds.add(layerId);
+    } else {
+      layerIds.insert(below, layerId);
+    }
     calls.add(
       RecordedStyleCall(
         'addLayer',

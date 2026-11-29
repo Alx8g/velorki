@@ -127,6 +127,16 @@ void main() {
       await tolerateMapGone(() async => ran = true);
       expect(ran, isTrue);
     });
+
+    test('says whether the write reached the map', () async {
+      expect(await tolerateMapGone(() async {}), isTrue);
+      expect(
+        await tolerateMapGone(
+          () async => throw PlatformException(code: 'MAP_DISPOSED'),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('styleRead', () {

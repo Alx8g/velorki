@@ -1397,6 +1397,54 @@ void main() {
         MapLayerIds.routeWindLayer,
       );
     });
+
+    test('alternative and original routes added after parts stay under the '
+        'whole track', () async {
+      final ops = RecordingStyleOps();
+      final adapter = _adapter(ops);
+      await adapter.attachToStyle();
+      final points = <LatLng>[
+        for (var i = 0; i < 70; i++) LatLng(47 + i * 0.0001, 8),
+      ];
+      await adapter.setTrackLine(points);
+
+      await adapter.setRouteLine(
+        'alt',
+        _points,
+        style: RouteLineStyle.alternative,
+      );
+      await adapter.setRouteLine(
+        'original',
+        _points,
+        style: RouteLineStyle.original,
+      );
+
+      final partLayers = ops.layerIds
+          .where((id) => id.startsWith('velorki-track-part-'))
+          .toList();
+      expect(partLayers, isNotEmpty);
+      for (final route in <String>[
+        MapLayerIds.routeCasingLayer('alt'),
+        MapLayerIds.routeLayer('alt'),
+        MapLayerIds.routeCasingLayer('original'),
+        MapLayerIds.routeLayer('original'),
+      ]) {
+        final routeIndex = ops.layerIds.indexOf(route);
+        expect(routeIndex, isNonNegative, reason: route);
+        expect(
+          ops.layerIds.indexOf(MapLayerIds.trackLayer),
+          greaterThan(routeIndex),
+          reason: route,
+        );
+        for (final part in partLayers) {
+          expect(
+            ops.layerIds.indexOf(part),
+            greaterThan(routeIndex),
+            reason: '$part over $route',
+          );
+        }
+      }
+    });
   });
 
   group('removeRouteLine and clearRouteLines', () {
@@ -1696,6 +1744,49 @@ void main() {
 
         await adapter.appendTrackLine(points.take(2).toList());
         expect(_renderedLiveTrack(ops), points.take(2).toList());
+      },
+    );
+
+    test('a swallowed committed-part write is drawn again, not marked '
+        'rendered', () async {
+      final ops = RecordingStyleOps();
+      final adapter = _adapter(ops);
+      await adapter.attachToStyle();
+      final points = <LatLng>[
+        for (var i = 0; i < 34; i++) LatLng(47 + i * 0.0001, 8),
+      ];
+      ops.scriptedSourceIds.add(const <String>[]);
+      ops.nextSetGeoJsonSourceApplied = false;
+
+      await adapter.setTrackLine(points.take(33).toList());
+      await adapter.appendTrackLine(<LatLng>[points.last]);
+
+      expect(_renderedLiveTrack(ops), points);
+    });
+
+    test(
+      'a disposed adapter does not keep creating a live-track part',
+      () async {
+        final ops = RecordingStyleOps();
+        final adapter = _adapter(ops);
+        await adapter.attachToStyle();
+        ops.clearCalls();
+        final gate = Completer<void>();
+        ops.nextAddGeoJsonSourceGate = gate;
+        final points = <LatLng>[
+          for (var i = 0; i < 70; i++) LatLng(47 + i * 0.0001, 8),
+        ];
+
+        final writing = adapter.setTrackLine(points);
+        await pumpEventQueue();
+        adapter.dispose();
+        ops.reloadStyle();
+        gate.complete();
+        await writing;
+
+        expect(ops.callsNamed('addGeoJsonSource'), hasLength(1));
+        expect(ops.callsNamed('addLayer'), isEmpty);
+        expect(ops.callsNamed('setGeoJsonSource'), isEmpty);
       },
     );
   });
@@ -2438,6 +2529,33 @@ void main() {
       expect(after.id, headingConeImageName);
       expect(after.imageBytes, isNot(before));
     });
+
+    test(
+      'track parts removed in the middle of a recolour do not break it',
+      () async {
+        final ops = RecordingStyleOps();
+        final adapter = _adapter(ops);
+        await adapter.attachToStyle();
+        final points = <LatLng>[
+          for (var i = 0; i < 40; i++) LatLng(47 + i * 0.0001, 8),
+        ];
+        await adapter.setTrackLine(points);
+        ops.beforeLayerProperties = (layerId) async {
+          if (layerId != MapLayerIds.trackPartLayer(0)) return;
+          ops.beforeLayerProperties = null;
+          await adapter.setTrackLine(const <LatLng>[]);
+        };
+
+        await adapter.setPalette(_repainted);
+
+        expect(
+          ops
+              .lastPropertiesOf(MapLayerIds.trackLayer)!
+              .properties!['line-color'],
+          '#555555',
+        );
+      },
+    );
 
     test('recolours every route line that is on the map', () async {
       final ops = RecordingStyleOps();
