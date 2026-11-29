@@ -107,14 +107,18 @@ class _AssistantModalLayout extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) => LayoutBuilder(
     builder: (context, constraints) {
       // In a wide window the root modal is already inside the phone column
-      // the display features leave for it; that column is the window the
-      // sheet sizes itself by, as the tab's own media is there.
+      // the display features leave for it; that column is what the sheet
+      // sizes itself by, as the tab's own media is there. The column is only
+      // a phone's width, though, so it cannot decide the shell's layout:
+      // the window does, as it does for the shell itself.
       final size = constraints.biggest;
+      final view = View.of(context);
+      final window = view.physicalSize / view.devicePixelRatio;
       final media = MediaQuery.of(context);
       return MediaQuery(
         data: media.copyWith(size: size),
         child: ShellLayoutScope(
-          layout: ShellLayout.resolve(size, ref.watch(railSideProvider)),
+          layout: ShellLayout.resolve(window, ref.watch(railSideProvider)),
           child: child,
         ),
       );

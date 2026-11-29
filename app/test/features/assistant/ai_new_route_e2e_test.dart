@@ -22,6 +22,7 @@ import 'package:velorki/features/map/data/position_provider.dart';
 import 'package:velorki/features/planner/application/planner_controller.dart';
 import 'package:velorki/features/planner/domain/route_profile.dart';
 import 'package:velorki/features/planner/presentation/planner_screen.dart';
+import 'package:velorki/features/shared/presentation/adaptive_docking_sheet.dart';
 import 'package:velorki/features/shared/presentation/ai_mark.dart';
 import 'package:velorki/features/shared/presentation/stat_tile.dart';
 import 'package:velorki/features/smart_loop/application/smart_loop_controller.dart';
@@ -521,6 +522,66 @@ void main() {
       expect(c.read(smartLoopControllerProvider).running, isFalse);
       await tester.pumpAndSettle();
     }
+
+    testWidgets('the planner card stays down through the handovers and '
+        'comes back where it was', (tester) async {
+      final relay = MockRelay(schemas: spec.check)..reply(loop());
+      final (harness, c) = await _openSheet(tester, relay);
+      harness.backend
+        ..delay = const Duration(milliseconds: 300)
+        ..error = const RoutingException(
+          kind: RoutingErrorKind.noRoute,
+          message: 'no way out',
+        );
+      final docking = tester.widget<AdaptiveDockingSheet>(
+        find.byType(AdaptiveDockingSheet),
+      );
+      final sheet = docking.controller;
+      final resting = docking.snapSizes!.single;
+      final lowered = docking.collapsedExtent;
+      expect(sheet.size, closeTo(lowered, 0.005));
+
+      Future<void> pumpCovered(Duration step) async {
+        await tester.pump(step);
+        expect(
+          sheet.size,
+          lessThan(lowered + 0.03),
+          reason: 'the planner card rose behind a covering sheet',
+        );
+      }
+
+      // Ask hands over to the loop search: one covering sheet closes and the
+      // next opens in the same moment. The planner card must not start back
+      // up in between.
+      await _send(tester, prompt: 'A 12 km loop from here');
+      for (var i = 0; i < 10; i++) {
+        await pumpCovered(const Duration(milliseconds: 100));
+      }
+      expect(find.byType(SmartLoopSheet), findsOneWidget);
+      expect(find.byType(AssistantSheet), findsNothing);
+
+      // Nor while the search runs, or when the loop sheet hands back to the
+      // assistant the same way.
+      for (var i = 0; i < 300; i++) {
+        await pumpCovered(const Duration(milliseconds: 200));
+        if (!c.read(smartLoopControllerProvider).running) break;
+      }
+      expect(c.read(smartLoopControllerProvider).running, isFalse);
+      for (var i = 0; i < 30; i++) {
+        await pumpCovered(const Duration(milliseconds: 100));
+        if (find.byType(SmartLoopSheet).evaluate().isEmpty &&
+            find.byType(AssistantSheet).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.byType(SmartLoopSheet), findsNothing);
+      expect(find.byType(AssistantSheet), findsOneWidget);
+
+      // Once the last covering sheet really has closed, the card comes back
+      // to the resting height it had before Ask opened.
+      await closeAssistant(tester);
+      expect(sheet.size, closeTo(resting, 0.005));
+    });
 
     testWidgets('that finds none brings the card back by itself, on New '
         'route, with what was asked for and that no loop was found', (

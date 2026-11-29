@@ -6,6 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:velorki/app/router.dart';
 import 'package:velorki/app/shell_layout.dart';
+import 'package:velorki/core/plus/plus_gate.dart';
+import 'package:velorki/features/assistant/application/route_digest_service.dart';
+import 'package:velorki/features/assistant/data/ai_consent_controller.dart';
+import 'package:velorki/features/assistant/domain/ai_consent.dart';
+import 'package:velorki/features/assistant/presentation/assistant_sheet.dart';
+import 'package:velorki/features/integrations/common/data/relay_client_provider.dart';
 import 'package:velorki/features/map/presentation/map_chrome.dart';
 import 'package:velorki/features/map/presentation/layers_sheet.dart';
 import 'package:velorki/features/map/presentation/map_controls.dart';
@@ -32,8 +38,11 @@ import 'package:velorki/features/smart_loop/presentation/smart_loop_sheet.dart';
 import 'package:velorki/features/shared/presentation/docking_sheet.dart';
 import 'package:velorki/features/shared/presentation/floating_bar.dart';
 import 'package:velorki/features/shared/presentation/wide_panel.dart';
+import 'package:velorki_api/velorki_api.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
+import '../features/assistant/support/fakes.dart';
+import '../features/integrations/support/fakes.dart';
 import '../features/recording/support/pump.dart';
 import '../support/app.dart';
 import '../support/settings.dart';
@@ -51,6 +60,33 @@ const Size _proSideways = Size(1376, 1032);
 /// A foldable's inner screen, upright and on its side.
 const Size _fold = Size(626, 890);
 const Size _foldSideways = Size(890, 626);
+
+/// A café beside the test route, for the assistant to show on the map.
+const DigestPlace _wideCafe = DigestPlace(
+  id: 'wide-cafe',
+  kind: 'cafe',
+  name: 'Kiosk',
+  km: 6.7,
+  offM: 20,
+  at: DigestPoint(lat: 48.0502, lon: 11.0501),
+);
+
+const RouteDigest _wideDigest = RouteDigest(
+  loop: false,
+  places: <DigestPlace>[_wideCafe],
+);
+
+const RouteAdvice _wideAdvice = RouteAdvice(
+  answer: 'The Kiosk at 6.7 km is about halfway.',
+  findings: <RouteFinding>[
+    RouteFinding(
+      kind: FindingKind.food,
+      text: 'Kiosk, a café 20 m off the route.',
+      placeId: 'wide-cafe',
+      fix: AddStopFix('wide-cafe'),
+    ),
+  ],
+);
 
 /// Puts the test view at [size] points, at two pixels a point, with the
 /// status bar's and the home indicator's safe areas, and [left] and [right]
@@ -554,6 +590,83 @@ void main() {
       });
     }
   }
+
+  testWidgets('Ask in a wide window presents in the column and shows a '
+      'finding in the free map beside it', (tester) async {
+    await _window(tester, _airSideways);
+    final relay = FakeRelayClient(
+      planEvents: const <PlanEvent>[RouteAdviceEvent(_wideAdvice), DoneEvent()],
+    );
+    final h = await pumpRecordingApp(
+      tester,
+      initialLocation: plannerRoute,
+      surfaceSize: _airSideways,
+      expectTextFits: false,
+      extraOverrides: [
+        relayClientProvider.overrideWithValue(relay),
+        routeDigestServiceProvider.overrideWithValue(
+          FakeRouteDigestService(digest: _wideDigest),
+        ),
+      ],
+    );
+    await tester.pumpAndSettle();
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(MapControls)),
+    );
+    container.read(plusEntitledProvider.notifier).value = true;
+    await container
+        .read(aiConsentControllerProvider.notifier)
+        .set(AiConsent.textOnly);
+    container
+        .read(plannerControllerProvider.notifier)
+        .loadSavedRoute(_savedRoute());
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.widgetWithText(LabeledIconButton, l10n.assistantAction),
+    );
+    await tester.pumpAndSettle();
+
+    // The modal sheet is the phone in the column, not a sheet across the
+    // window or one compressed by the column's own width.
+    final column = _column(_airSideways);
+    final sheet = _rect(tester, find.byKey(assistantSheetSurfaceKey));
+    expect(find.byType(AssistantSheet), findsOneWidget);
+    expect(sheet.left, closeTo(column.left, 1));
+    expect(sheet.right, closeTo(column.right, 1));
+    expect(sheet.bottom, closeTo(_airSideways.height, 1));
+
+    Finder inSheet(Finder finder) =>
+        find.descendant(of: find.byType(AssistantSheet), matching: finder);
+    await tester.enterText(
+      inSheet(find.byType(TextField)),
+      l10n.assistantRouteExampleCoffee,
+    );
+    await tester.tap(
+      inSheet(find.widgetWithText(FilledButton, l10n.assistantSend)),
+    );
+    await tester.pumpAndSettle();
+
+    h.map
+      ..movedTo = null
+      ..movedPadding = null;
+    final show = inSheet(find.text(l10n.assistantFindingShow));
+    await tester.ensureVisible(show);
+    await tester.pumpAndSettle();
+    await tester.tap(show);
+    await tester.pumpAndSettle();
+
+    // A finding is centred in the wide window's free map beside the column:
+    // the column, the safe areas and a margin are the whole padding. With
+    // the column's narrow media mistaken for the shell's layout this was a
+    // phone's padding above the assistant card instead.
+    expect(h.map.movedTo, const LatLng(48.0502, 11.0501));
+    expect(
+      h.map.movedPadding,
+      EdgeInsets.fromLTRB(column.right + 24, 24 + 24, 24, 20 + 24),
+    );
+    await unmountApp(tester);
+  });
 
   for (final (name, size, wide) in const [
     ('in a wide window, in the column, the map beside it', _airSideways, true),
