@@ -544,6 +544,10 @@ class RecordingMapController implements MapController {
   Future<void> setTrackLine(List<LatLng> points) => inner.setTrackLine(points);
 
   @override
+  Future<void> appendTrackLine(List<LatLng> points) =>
+      inner.appendTrackLine(points);
+
+  @override
   Future<void> setTrackSegments(List<TrackSegment> segments) =>
       inner.setTrackSegments(segments);
 

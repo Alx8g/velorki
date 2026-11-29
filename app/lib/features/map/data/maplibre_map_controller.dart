@@ -24,6 +24,7 @@ import 'cyclosm_tone.dart';
 import 'marker_glyph.dart';
 import 'marker_layers.dart';
 import 'geojson.dart';
+import 'live_track_geometry.dart';
 import 'heading_cone.dart';
 import 'local_file_url.dart';
 import 'map_image_ratio.dart';
@@ -41,6 +42,12 @@ abstract final class MapLayerIds {
   static const String cyclosmLayer = 'velorki-cyclosm-raster';
   static const String trackSource = 'velorki-track';
   static const String trackLayer = 'velorki-track-line';
+
+  /// Source and layer of the committed live-track part at [level]. The tail
+  /// stays in [trackSource]; these exist only once a recording is long enough
+  /// to commit a power-of-two part.
+  static String trackPartSource(int level) => 'velorki-track-part-$level';
+  static String trackPartLayer(int level) => 'velorki-track-part-$level-line';
   static const String searchPinSource = 'velorki-search-pin';
   static const String searchPinLayer = 'velorki-search-pin-dot';
   static const String searchPinLabelLayer = 'velorki-search-pin-label';
@@ -1068,12 +1075,22 @@ class MaplibreMapControllerAdapter implements MapController {
   LatLng? _routeCursor;
   bool _routeCursorWriting = false;
   bool _routeCursorAgain = false;
-  List<LatLng> _track = const <LatLng>[];
+  // The plain track as asked for, append-only so one more fix does not copy
+  // the ride behind it. The tail of it is written to `trackSource`; full
+  // chunks move into immutable power-of-two parts in sources of their own.
+  AppendOnlyList<LatLng> _track = AppendOnlyList<LatLng>();
   // The two ways of drawing the track share one source and one layer, so only
   // one of them is ever set; `_trackColoured` is what the layer currently
   // paints with, so a recording does not rewrite the paint on every fix.
   List<TrackSegment> _trackSegments = const <TrackSegment>[];
   bool _trackColoured = false;
+  // Track writes are serialised and coalesced: snapshots arrive faster than
+  // a platform write may answer, and only the newest state is worth drawing.
+  Future<void> _trackQueue = Future<void>.value();
+  Object? _renderedTrackSeries;
+  int _renderedTrackLength = 0;
+  final Map<int, LiveTrackPart> _renderedTrackParts = <int, LiveTrackPart>{};
+  final Set<int> _trackPartLevelsInStyle = <int>{};
   // The wind on the planned route, replayed after a style reload.
   List<WindSegment> _routeWind = const <WindSegment>[];
   // The rain or the gradient on the planned route, the same.
@@ -1204,8 +1221,13 @@ class MaplibreMapControllerAdapter implements MapController {
     _stopGroupFans.clear();
     _stopsWritten.clear();
     // A fresh style draws the track in the plain colour until something asks
-    // for the speed ramp again.
+    // for the speed ramp again, and holds none of the live track's committed
+    // parts. The replay builds them from the remembered line.
     _trackColoured = false;
+    _trackPartLevelsInStyle.clear();
+    _renderedTrackSeries = null;
+    _renderedTrackLength = 0;
+    _renderedTrackParts.clear();
     // A fresh style has no puck, so the next fix is drawn where it is rather
     // than walked there from wherever the old one stood.
     _puckWalk?.cancel();
@@ -1400,8 +1422,9 @@ class MaplibreMapControllerAdapter implements MapController {
       await setSearchPin(_searchPin, label: _searchPinLabel);
     }
     if (_routeCursor != null) await setRouteCursor(_routeCursor);
-    if (_track.isNotEmpty) await setTrackLine(_track);
-    if (_trackSegments.isNotEmpty) await setTrackSegments(_trackSegments);
+    if (_track.isNotEmpty || _trackSegments.isNotEmpty) {
+      await _writeDesiredTrack();
+    }
     if (_routeWind.isNotEmpty) await setRouteWind(_routeWind);
     if (_routeColours.isNotEmpty) await setRouteColours(_routeColours);
     final lines = Map<String, List<LatLng>>.of(_routePoints);
@@ -2082,6 +2105,12 @@ class MaplibreMapControllerAdapter implements MapController {
     for (final entry in _baseLayerProperties().entries) {
       await _ops.setLayerProperties(entry.key, entry.value);
     }
+    for (final level in _trackPartLevelsInStyle) {
+      await _ops.setLayerProperties(
+        MapLayerIds.trackPartLayer(level),
+        _trackPartProperties(),
+      );
+    }
     // The cone, the marker glyphs and the stops are bitmaps, not style
     // colours, so they have to be drawn again.
     await _addStopClusterImage();
@@ -2240,13 +2269,23 @@ class MaplibreMapControllerAdapter implements MapController {
 
   /// Everything the track line is drawn with, in the flat colour of a
   /// recording or the speed ramp of a finished ride.
-  ml.LineLayerProperties _trackProperties() => ml.LineLayerProperties(
-    lineColor: _trackLineColor(),
-    lineWidth: 4.0,
-    lineOpacity: 0.9,
-    lineCap: 'round',
-    lineJoin: 'round',
-  );
+  ml.LineLayerProperties _trackProperties() =>
+      _trackLineProperties(_trackLineColor());
+
+  /// The committed parts of a live line are always in the flat recording
+  /// colour, even while the tail source is re-used for a finished ride's
+  /// speed ramp (by then every part is gone).
+  ml.LineLayerProperties _trackPartProperties() =>
+      _trackLineProperties(palette.track);
+
+  ml.LineLayerProperties _trackLineProperties(Object lineColor) =>
+      ml.LineLayerProperties(
+        lineColor: lineColor,
+        lineWidth: 4.0,
+        lineOpacity: 0.9,
+        lineCap: 'round',
+        lineJoin: 'round',
+      );
 
   /// How every point on the map is drawn, in this palette's colours.
   MarkerLayers get _markers => MarkerLayers(palette);
@@ -2600,35 +2639,169 @@ class MaplibreMapControllerAdapter implements MapController {
   }
 
   @override
-  Future<void> setTrackLine(List<LatLng> points) async {
-    _track = List<LatLng>.unmodifiable(points);
+  Future<void> setTrackLine(List<LatLng> points) {
+    _track = points is AppendOnlyList<LatLng>
+        ? points
+        : AppendOnlyList<LatLng>.of(points);
     _trackSegments = const <TrackSegment>[];
-    if (!_attached) return;
-    if (await _hasSource(MapLayerIds.trackSource) == false) {
-      await attachToStyle();
-      return;
-    }
-    await _setTrackColoured(false);
-    await _writeBaseSource(
-      MapLayerIds.trackSource,
-      lineFeatureCollection(points),
-    );
+    return _queuedTrackWrite();
   }
 
   @override
-  Future<void> setTrackSegments(List<TrackSegment> segments) async {
+  Future<void> appendTrackLine(List<LatLng> points) {
+    if (points.isEmpty) return Future<void>.value();
+    _track = _trackSegments.isEmpty
+        ? _track.appendAll(points)
+        : AppendOnlyList<LatLng>.of(points);
+    _trackSegments = const <TrackSegment>[];
+    return _queuedTrackWrite();
+  }
+
+  @override
+  Future<void> setTrackSegments(List<TrackSegment> segments) {
     _trackSegments = List<TrackSegment>.unmodifiable(segments);
-    _track = const <LatLng>[];
-    if (!_attached) return;
+    _track = AppendOnlyList<LatLng>();
+    return _queuedTrackWrite();
+  }
+
+  /// Serialises track writes. Every pass reads the newest [_track] rather
+  /// than the list its call arrived with, so a queue of one-second snapshots
+  /// collapses into the one write that matters.
+  Future<void> _queuedTrackWrite() {
+    final next = _trackQueue.then((_) => _writeDesiredTrack());
+    _trackQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _writeDesiredTrack() async {
+    if (!_attached || _disposed) return;
     if (await _hasSource(MapLayerIds.trackSource) == false) {
-      await attachToStyle();
+      // The style dropped our sources without a style-loaded callback. The
+      // replay inside the rebuild writes the track directly rather than
+      // queueing behind this very write, which would never finish.
+      if (_reattaching) return;
+      _reattaching = true;
+      try {
+        await attachToStyle();
+      } finally {
+        _reattaching = false;
+      }
       return;
     }
-    await _setTrackColoured(true);
+    if (_trackSegments.isNotEmpty) {
+      await _removeTrackPartLevels();
+      _renderedTrackSeries = null;
+      _renderedTrackLength = 0;
+      _renderedTrackParts.clear();
+      await _setTrackColoured(true);
+      await _writeBaseSource(
+        MapLayerIds.trackSource,
+        trackSegmentsFeatureCollection(_trackSegments),
+      );
+      return;
+    }
+    await _writeTrackLine();
+  }
+
+  /// Writes the plain live line: immutable power-of-two parts for what is
+  /// committed, only the short tail again for an ordinary fix.
+  Future<void> _writeTrackLine() async {
+    final track = _track;
+    var replaced = false;
+    if (_renderedTrackSeries != track.series) {
+      await _removeTrackPartLevels();
+      _renderedTrackParts.clear();
+      _renderedTrackSeries = track.series;
+      _renderedTrackLength = 0;
+      replaced = true;
+    }
+    if (!replaced && _renderedTrackLength == track.length) return;
+    await _setTrackColoured(false);
+    final layout = LiveTrackLayout.forPointCount(track.length);
+    final levels = <int>{
+      ..._renderedTrackParts.keys,
+      ...layout.parts.keys,
+    }.toList()..sort();
+
+    // New and grown parts first. Until the tail is rewritten below it still
+    // covers these points, so the line never opens a gap while the promotion
+    // is under way.
+    for (final level in levels) {
+      final part = layout.parts[level];
+      if (part == null || part == _renderedTrackParts[level]) continue;
+      await _ensureTrackPartLevel(level);
+      await _writeBaseSource(
+        MapLayerIds.trackPartSource(level),
+        lineFeatureCollection(
+          _trackRange(track, part.pointStart, part.pointEnd),
+        ),
+      );
+      _renderedTrackParts[level] = part;
+    }
+    // A bit that disappeared in the promotion is only cleared once its
+    // replacement exists. The empty layer itself stays: it may be needed again
+    // a few seconds later, and an empty feature collection costs nothing to
+    // paint.
+    for (final level in levels) {
+      if (layout.parts[level] != null ||
+          !_renderedTrackParts.containsKey(level)) {
+        continue;
+      }
+      await _writeBaseSource(
+        MapLayerIds.trackPartSource(level),
+        emptyFeatureCollection(),
+      );
+      _renderedTrackParts.remove(level);
+    }
+
     await _writeBaseSource(
       MapLayerIds.trackSource,
-      trackSegmentsFeatureCollection(segments),
+      lineFeatureCollection(_trackRange(track, layout.tailStart, track.length)),
     );
+    _renderedTrackLength = track.length;
+  }
+
+  Iterable<LatLng> _trackRange(List<LatLng> track, int start, int end) sync* {
+    for (var i = start; i < end; i++) {
+      yield track[i];
+    }
+  }
+
+  Future<void> _ensureTrackPartLevel(int level) async {
+    if (_trackPartLevelsInStyle.contains(level)) return;
+    final source = MapLayerIds.trackPartSource(level);
+    await _ops.addGeoJsonSource(source, emptyFeatureCollection());
+    // With the track itself: under its tail, so a followed route keeps the
+    // order it has against the rest of the recording. Inserting here also
+    // keeps every part above an alternative route, as the plain track is.
+    // The parts draw the same contiguous line, so their order among
+    // themselves does not matter.
+    await _ops.addLayer(
+      source,
+      MapLayerIds.trackPartLayer(level),
+      _trackPartProperties(),
+      belowLayerId: MapLayerIds.trackLayer,
+      enableInteraction: false,
+    );
+    _trackPartLevelsInStyle.add(level);
+  }
+
+  /// Takes every committed live-line part off the map, for a replacement, a
+  /// finished ride drawn as speed segments, or a clear.
+  Future<void> _removeTrackPartLevels() async {
+    for (final level in List<int>.of(_trackPartLevelsInStyle)) {
+      try {
+        await _ops.removeLayer(MapLayerIds.trackPartLayer(level));
+      } on PlatformException catch (e) {
+        if (!isStyleGoneError(e)) rethrow;
+      }
+      try {
+        await _ops.removeSource(MapLayerIds.trackPartSource(level));
+      } on PlatformException catch (e) {
+        if (!isStyleGoneError(e)) rethrow;
+      }
+      _trackPartLevelsInStyle.remove(level);
+    }
   }
 
   @override

@@ -200,6 +200,9 @@ class FakeMapController implements MapController {
   /// Every [setTrackLine] call, in order.
   final List<List<LatLng>> trackLineCalls = <List<LatLng>>[];
 
+  /// Every [appendTrackLine] call, in order.
+  final List<List<LatLng>> trackAppendCalls = <List<LatLng>>[];
+
   /// The segments of the last [setTrackSegments] call.
   List<TrackSegment> trackSegments = const <TrackSegment>[];
 
@@ -319,6 +322,7 @@ class FakeMapController implements MapController {
     turnMarkers = const <MapTurnMarker>[];
     trackLine = const <LatLng>[];
     trackLineCalls.clear();
+    trackAppendCalls.clear();
     position = null;
     positionCalls.clear();
     cyclosmOverlay = false;
@@ -456,6 +460,15 @@ class FakeMapController implements MapController {
     final copy = List<LatLng>.unmodifiable(points);
     trackLine = copy;
     trackLineCalls.add(copy);
+    trackSegments = const <TrackSegment>[];
+  }
+
+  @override
+  Future<void> appendTrackLine(List<LatLng> points) async {
+    if (points.isEmpty) return;
+    final copy = List<LatLng>.unmodifiable(points);
+    trackLine = List<LatLng>.unmodifiable(<LatLng>[...trackLine, ...copy]);
+    trackAppendCalls.add(copy);
     trackSegments = const <TrackSegment>[];
   }
 

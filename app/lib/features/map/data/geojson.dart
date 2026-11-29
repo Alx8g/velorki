@@ -112,10 +112,11 @@ List<double> lngLat(LatLng p) => <double>[p.lon, p.lat];
 /// One `LineString` feature, or an empty collection for fewer than two points
 /// — a one point line is invalid GeoJSON and MapLibre drops the whole source.
 Map<String, dynamic> lineFeatureCollection(
-  List<LatLng> points, {
+  Iterable<LatLng> points, {
   Map<String, dynamic> properties = const <String, dynamic>{},
 }) {
-  if (points.length < 2) return emptyFeatureCollection();
+  final coordinates = <List<double>>[for (final point in points) lngLat(point)];
+  if (coordinates.length < 2) return emptyFeatureCollection();
   return <String, dynamic>{
     'type': 'FeatureCollection',
     'features': <Map<String, dynamic>>[
@@ -124,7 +125,7 @@ Map<String, dynamic> lineFeatureCollection(
         'properties': Map<String, dynamic>.from(properties),
         'geometry': <String, dynamic>{
           'type': 'LineString',
-          'coordinates': points.map(lngLat).toList(),
+          'coordinates': coordinates,
         },
       },
     ],

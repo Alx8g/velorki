@@ -16,19 +16,24 @@ import '../domain/ride.dart';
 @immutable
 class RecordingUiState {
   /// Creates the state.
-  const RecordingUiState({
+  RecordingUiState({
     this.snapshot,
-    this.track = const <LatLng>[],
+    AppendOnlyList<LatLng>? track,
     this.busy = false,
     this.follow = FollowChoice.plan,
     this.followChosen = false,
-  });
+  }) : track = track ?? AppendOnlyList<LatLng>();
 
   /// The latest snapshot, `null` while nothing is being recorded.
   final RecordingSnapshot? snapshot;
 
   /// The track so far, grown one snapshot at a time rather than resent.
-  final List<LatLng> track;
+  ///
+  /// The append-only view shares its backing list with the state's previous
+  /// track, so one more second of a ride costs the second's fixes, not a copy
+  /// of everything ridden. Its [AppendOnlyList.series] says whether it is
+  /// that same growing track or a replacement.
+  final AppendOnlyList<LatLng> track;
 
   /// Whether a start or stop is in flight, so the buttons can be disabled.
   final bool busy;
@@ -54,7 +59,7 @@ class RecordingUiState {
   /// A copy with the given fields replaced.
   RecordingUiState copyWith({
     RecordingSnapshot? snapshot,
-    List<LatLng>? track,
+    AppendOnlyList<LatLng>? track,
     bool? busy,
     FollowChoice? follow,
     bool? followChosen,
@@ -85,8 +90,8 @@ class RecordingController extends Notifier<RecordingUiState> {
     return RecordingUiState(
       snapshot: last,
       track: last?.lastPosition == null
-          ? const <LatLng>[]
-          : <LatLng>[last!.lastPosition!],
+          ? AppendOnlyList<LatLng>()
+          : AppendOnlyList<LatLng>.of(<LatLng>[last!.lastPosition!]),
     );
   }
 
@@ -125,7 +130,7 @@ class RecordingController extends Notifier<RecordingUiState> {
   /// recorder; the caller shows the message.
   Future<void> start({required String notificationTitle}) async {
     if (state.isRecording || state.busy) return;
-    state = state.copyWith(busy: true, track: const <LatLng>[]);
+    state = state.copyWith(busy: true, track: AppendOnlyList<LatLng>());
     _listening = true;
     try {
       await _service.start(
@@ -205,7 +210,7 @@ class RecordingController extends Notifier<RecordingUiState> {
     if (!running) return false;
     _listening = true;
     state = state.copyWith(
-      track: await _journalTrack(recording.rideId),
+      track: AppendOnlyList<LatLng>.of(await _journalTrack(recording.rideId)),
       follow: _followOf(recording.routeId),
     );
     return true;
@@ -226,7 +231,9 @@ class RecordingController extends Notifier<RecordingUiState> {
         notificationTitle: notificationTitle,
         precision: _precision,
       );
-      state = state.copyWith(track: await _journalTrack(recording.rideId));
+      state = state.copyWith(
+        track: AppendOnlyList<LatLng>.of(await _journalTrack(recording.rideId)),
+      );
     } finally {
       state = state.copyWith(busy: false);
     }
@@ -251,7 +258,9 @@ class RecordingController extends Notifier<RecordingUiState> {
         notificationTitle: notificationTitle,
         precision: _precision,
       );
-      state = state.copyWith(track: await _journalTrack(ride.id));
+      state = state.copyWith(
+        track: AppendOnlyList<LatLng>.of(await _journalTrack(ride.id)),
+      );
     } catch (_) {
       _listening = false;
       rethrow;
@@ -298,9 +307,7 @@ class RecordingController extends Notifier<RecordingUiState> {
     if (!_listening) return;
     state = state.copyWith(
       snapshot: snapshot,
-      track: snapshot.newPoints.isEmpty
-          ? state.track
-          : <LatLng>[...state.track, ...snapshot.newPoints],
+      track: state.track.appendAll(snapshot.newPoints),
     );
   }
 

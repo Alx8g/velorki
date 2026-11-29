@@ -1078,6 +1078,22 @@ void main() {
     expect(calls('moveTo'), hasLength(1));
     expect(calls('setTrackLine'), isNotEmpty);
     expect(container.read(recorderOwnsPuckProvider), isTrue);
+
+    // The next fix does not push the ride behind it over the map interface
+    // again: only the point itself is appended.
+    await emitSnapshot(
+      tester,
+      h,
+      _snapshot(
+        newPoints: const [LatLng(48.15, 11.25)],
+        lastPosition: const LatLng(48.15, 11.25),
+      ),
+    );
+    expect(calls('appendTrackLine'), hasLength(2));
+    expect(calls('appendTrackLine').last.arguments.single, [
+      const LatLng(48.15, 11.25),
+    ]);
+    expect(h.map.trackLine, hasLength(3));
     h.map.onCameraIdle?.call();
     await tester.pump();
 
@@ -1110,7 +1126,7 @@ void main() {
     // to the rider once, without waiting for the next fix.
     container.read(activeTabProvider.notifier).show(recordingRoute);
     await tester.pump();
-    expect(calls('setTrackLine').last.arguments.single, hasLength(3));
+    expect(calls('setTrackLine').last.arguments.single, hasLength(4));
     expect(calls('moveTo'), hasLength(movesBefore + 1));
     expect(calls('moveTo').last.arguments.first, const LatLng(48.2, 11.3));
     expect(h.map.onCameraIdle, isNotNull);
@@ -1145,8 +1161,9 @@ void main() {
     // No sensor is paired, so the third row is not there at all.
     expect(find.text(l10n.statHeartRate.toUpperCase()), findsNothing);
 
-    final track = h.map.calls.where((c) => c.method == 'setTrackLine').last;
-    expect(track.arguments.first, hasLength(2));
+    final appends = h.map.calls.where((c) => c.method == 'appendTrackLine');
+    expect(appends.single.arguments.single, hasLength(2));
+    expect(h.map.trackLine, hasLength(2));
     expect(h.map.calls.where((c) => c.method == 'setPosition'), isNotEmpty);
 
     await unmountApp(tester);

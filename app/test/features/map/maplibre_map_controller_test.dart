@@ -11,6 +11,7 @@ import 'package:maplibre_gl/maplibre_gl.dart' as ml;
 import 'package:velorki/features/map/data/cyclosm_tone.dart';
 import 'package:velorki/features/map/data/geojson.dart';
 import 'package:velorki/features/map/data/heading_cone.dart';
+import 'package:velorki/features/map/data/live_track_geometry.dart';
 import 'package:velorki/features/map/application/map_drawn.dart';
 import 'package:velorki/features/map/data/maplibre_map_controller.dart';
 import 'package:velorki/features/map/data/marker_glyph.dart';
@@ -83,6 +84,40 @@ int pngWidth(List<int> png) =>
 /// The features of the collection last written to [sourceId].
 List<dynamic> _featuresOf(RecordingStyleOps ops, String sourceId) =>
     ops.lastGeoJsonOf(sourceId)!['features'] as List<dynamic>;
+
+/// The coordinates of every line feature in [geojson], flattened.
+List<List<double>> _lineCoordinates(Map<String, dynamic> geojson) =>
+    <List<double>>[
+      for (final feature in geojson['features'] as List<dynamic>)
+        ...(feature as Map<String, dynamic>)['geometry']['coordinates']
+            as List<dynamic>,
+    ].map((c) => (c as List).cast<double>()).toList();
+
+/// The live track drawn across the committed part sources and the tail, with
+/// each seam point kept once. The parts are chronological from the highest
+/// level to the lowest by construction.
+List<LatLng> _renderedLiveTrack(RecordingStyleOps ops) {
+  final rendered = <LatLng>[];
+  final levels = <int>[
+    for (final id in ops.sourceIds)
+      if (id.startsWith('velorki-track-part-'))
+        int.parse(id.substring('velorki-track-part-'.length)),
+  ]..sort((a, b) => b.compareTo(a));
+  void add(Map<String, dynamic>? geojson) {
+    if (geojson == null) return;
+    final coordinates = _lineCoordinates(geojson);
+    for (var i = 0; i < coordinates.length; i++) {
+      if (rendered.isNotEmpty && i == 0) continue;
+      rendered.add(LatLng(coordinates[i][1], coordinates[i][0]));
+    }
+  }
+
+  for (final level in levels) {
+    add(ops.lastGeoJsonOf(MapLayerIds.trackPartSource(level)));
+  }
+  add(ops.lastGeoJsonOf(MapLayerIds.trackSource));
+  return rendered;
+}
 
 /// The properties of the first feature last written to [sourceId].
 Map<String, dynamic> _firstProperties(RecordingStyleOps ops, String source) =>
@@ -1580,6 +1615,89 @@ void main() {
       );
       expect(_featuresOf(ops, MapLayerIds.trackSource), hasLength(1));
     });
+
+    test(
+      'appending rewrites only the short tail and renders every point',
+      () async {
+        final ops = RecordingStyleOps();
+        final adapter = _adapter(ops);
+        await adapter.attachToStyle();
+        final points = <LatLng>[
+          for (var i = 0; i < 100; i++) LatLng(47 + i * 0.0001, 8 + i * 0.0001),
+        ];
+        await adapter.setTrackLine(points.take(1).toList());
+        for (var i = 1; i < liveTrackChunkPoints + 8; i++) {
+          await adapter.appendTrackLine(<LatLng>[points[i]]);
+        }
+        ops.clearCalls();
+
+        for (var i = liveTrackChunkPoints + 8; i < points.length; i++) {
+          await adapter.appendTrackLine(<LatLng>[points[i]]);
+        }
+
+        final tailCoordinates = ops
+            .callsNamed('setGeoJsonSource')
+            .where((c) => c.id == MapLayerIds.trackSource)
+            .map((c) => _lineCoordinates(c.geojson!).length);
+        expect(tailCoordinates, isNotEmpty);
+        for (final count in tailCoordinates) {
+          expect(count, lessThanOrEqualTo(liveTrackChunkPoints + 1));
+        }
+        final largestWrite = ops
+            .callsNamed('setGeoJsonSource')
+            .where(
+              (c) =>
+                  c.id == MapLayerIds.trackSource ||
+                  (c.id?.startsWith('velorki-track-part-') ?? false),
+            )
+            .map((c) => _lineCoordinates(c.geojson!).length)
+            .fold<int>(0, (a, b) => a > b ? a : b);
+        expect(largestWrite, lessThan(points.length));
+        expect(_renderedLiveTrack(ops), points);
+      },
+    );
+
+    test('a style reload restores a long live track exactly', () async {
+      final ops = RecordingStyleOps();
+      final adapter = _adapter(ops);
+      await adapter.attachToStyle();
+      final points = <LatLng>[
+        for (var i = 0; i < 90; i++) LatLng(47 + i * 0.0001, 8),
+      ];
+      await adapter.setTrackLine(points.take(1).toList());
+      for (var i = 1; i < points.length; i++) {
+        await adapter.appendTrackLine(<LatLng>[points[i]]);
+      }
+
+      ops.reloadStyle();
+      await adapter.attachToStyle();
+
+      expect(_renderedLiveTrack(ops), points);
+    });
+
+    test(
+      'clearing removes the committed parts before a new track starts',
+      () async {
+        final ops = RecordingStyleOps();
+        final adapter = _adapter(ops);
+        await adapter.attachToStyle();
+        final points = <LatLng>[
+          for (var i = 0; i < 70; i++) LatLng(47, 8 + i * 0.0001),
+        ];
+        await adapter.setTrackLine(points);
+
+        await adapter.setTrackLine(const <LatLng>[]);
+
+        expect(_renderedLiveTrack(ops), isEmpty);
+        expect(
+          ops.callsNamed('removeSource').map((c) => c.id),
+          contains(MapLayerIds.trackPartSource(1)),
+        );
+
+        await adapter.appendTrackLine(points.take(2).toList());
+        expect(_renderedLiveTrack(ops), points.take(2).toList());
+      },
+    );
   });
 
   group('setTrackSegments', () {

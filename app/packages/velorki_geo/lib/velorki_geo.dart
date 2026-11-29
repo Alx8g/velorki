@@ -4,6 +4,7 @@
 /// Pure Dart, no Flutter dependency.
 library;
 
+export 'src/append_only_list.dart';
 export 'src/bounding_box.dart';
 export 'src/compact_track.dart';
 export 'src/geodesy.dart';

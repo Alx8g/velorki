@@ -504,6 +504,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   int _sheetPage = 0;
 
   int _drawnTrackPoints = -1;
+  Object? _drawnTrackSeries;
   String? _drawnRouteId;
   RouteLineStyle? _drawnRouteStyle;
   String? _drawnBranchId;
@@ -697,6 +698,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
     // it all, and a ride being followed takes the camera back to the rider
     // once, wherever the other tab left it.
     _drawnTrackPoints = -1;
+    _drawnTrackSeries = null;
     _drawnRouteId = null;
     _drawnRouteStyle = null;
     _drawnBranchId = null;
@@ -774,6 +776,7 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
       unawaited(map.setWaypoints(const <MapWaypoint>[]));
     }
     _drawnTrackPoints = -1;
+    _drawnTrackSeries = null;
     _drawnRouteId = null;
     _drawnRouteStyle = null;
     _drawnBranchId = null;
@@ -1173,9 +1176,24 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
       _northDue = false;
       _resetBearing(map);
     }
-    if (_drawing && state.track.length != _drawnTrackPoints) {
-      _drawnTrackPoints = state.track.length;
-      unawaited(map.setTrackLine(state.track));
+    if (_drawing) {
+      final track = state.track;
+      final replaced =
+          _drawnTrackSeries != track.series ||
+          _drawnTrackPoints < 0 ||
+          _drawnTrackPoints > track.length;
+      if (replaced) {
+        _drawnTrackSeries = track.series;
+        _drawnTrackPoints = track.length;
+        unawaited(map.setTrackLine(track));
+      } else if (track.length != _drawnTrackPoints) {
+        // Only the fixes since the line on the map cross the interface. The
+        // append-only track hands them out without copying what is already
+        // drawn; the map still owns the whole line for a style replay.
+        final added = track.suffix(_drawnTrackPoints).toList(growable: false);
+        _drawnTrackPoints = track.length;
+        unawaited(map.appendTrackLine(added));
+      }
     }
     final snapshot = state.snapshot;
     final position = snapshot?.lastPosition;
