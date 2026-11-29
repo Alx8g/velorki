@@ -355,6 +355,29 @@ void main() {
     expect(home.arrived, isTrue);
   });
 
+  test('an exact out-and-back advances onto its return leg', () {
+    LatLng north(double metres) => LatLng(_lat0 + metres / _mPerDegLat, _lon0);
+    final line = <LatLng>[
+      for (var i = 0; i <= 10; i++) north(i * 50),
+      for (var i = 9; i >= 0; i--) north(i * 50),
+    ];
+    final navigator = TurnNavigator(line: line, turns: const []);
+    const alongs = <double>[350, 450, 500, 550, 600, 700, 900];
+
+    for (final along in alongs) {
+      final outboundMetres = along <= 500 ? along : 1000 - along;
+      final progress = navigator.update(
+        north(outboundMetres),
+        headingDeg: along <= 500 ? 0 : 180,
+      );
+      expect(
+        progress.alongM,
+        closeTo(along, 0.5),
+        reason: 'at $along m the rider must not walk backwards',
+      );
+    }
+  });
+
   test('an empty line reports nothing at all', () {
     final navigator = TurnNavigator(line: const [], turns: const [_left]);
 

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -331,6 +331,22 @@ class NavigationController extends _$NavigationController {
   /// every fix is projected onto the plan.
   List<double> _planCumulative = const <double>[];
 
+  /// The segment and exact along-route position of the plan the rider was
+  /// last matched to, the middle of the next projection's window. Unlike
+  /// [_planAlongM], this keeps moving with every projected fix, on or off the
+  /// route, because it is the continuity reference for the geometric match
+  /// rather than the rider's last genuinely on-route position.
+  int? _planSegment;
+  double? _planProjectionAlongM;
+
+  /// Identity of the detour the projection cache belongs to, the distances
+  /// from the start of its branch to each of the branch's points, and the
+  /// segment and along-route position of it the rider was last matched to.
+  String? _detourKey;
+  List<double> _detourCumulative = const <double>[];
+  int? _detourSegment;
+  double? _detourProjectionAlongM;
+
   /// The plan's waypoints, how far along it each one is, and the ones the
   /// rider has not reached yet.
   List<LatLng> _machinePlanWaypoints = const <LatLng>[];
@@ -438,6 +454,16 @@ class NavigationController extends _$NavigationController {
     return _planAlongM;
   }
 
+  /// The projection caches as the tests need to see them: the detour's
+  /// cumulative distances, and the segment each line was last matched to.
+  @visibleForTesting
+  ({List<double> detourCumulative, int? detourSegment, int? planSegment})
+  debugProjectionState() => (
+    detourCumulative: _detourCumulative,
+    detourSegment: _detourSegment,
+    planSegment: _planSegment,
+  );
+
   /// Works out the progress for whatever the recorder, the settings and the
   /// route say right now.
   NavigationProgress? _compute() {
@@ -469,6 +495,8 @@ class NavigationController extends _$NavigationController {
       _planKey = chosen.key;
       if (rideId != null) _rideId = rideId;
       _planAlongM = 0;
+      _planSegment = null;
+      _planProjectionAlongM = null;
       _detours = 0;
       _offRouteState = OffRouteState.onRoute;
       _guidance = null;
@@ -477,6 +505,7 @@ class NavigationController extends _$NavigationController {
       _replannedAt = null;
       _cancelRouting();
       _setDetour(null);
+      _resetDetourProjection();
     }
 
     // The plan is the route the rider chose, unless the ride was re-planned
@@ -488,6 +517,8 @@ class NavigationController extends _$NavigationController {
       _machineKey = plan.key;
       _machine = OffRouteMachine(line: plan.line);
       _planCumulative = cumulativeDistances(plan.line);
+      _planSegment = null;
+      _planProjectionAlongM = null;
       _machinePlanWaypoints = plan.waypoints;
       _stopAlongs = stopAlongs(plan.line, _planCumulative, plan.waypoints);
       _stopsAhead = const <LatLng>[];
@@ -524,6 +555,7 @@ class NavigationController extends _$NavigationController {
       position,
       now: now,
       accuracyM: snapshot.accuracyM,
+      headingDeg: snapshot.headingDeg,
     );
     _progress = progress;
     final cues = _announcer!.update(
@@ -568,11 +600,16 @@ class NavigationController extends _$NavigationController {
   ) {
     final machine = _machine;
     if (machine == null) return;
-    final onPlan = projectOnLine(
+    final onPlan = projectOnLineWindowed(
       plan.line,
       position,
       cumulative: _planCumulative,
+      lastSegment: _planSegment,
+      lastAlongM: _planProjectionAlongM,
+      headingDeg: snapshot.headingDeg,
     );
+    _planSegment = onPlan.segment;
+    _planProjectionAlongM = onPlan.alongM;
     // Only a fix that is really on the plan moves the rider along it: a
     // rejoin is aimed from the last corner they actually rode. The same gate
     // the machine restores on, so the two never disagree about where the
@@ -590,9 +627,11 @@ class NavigationController extends _$NavigationController {
       now: now,
       mode: mode,
       alongNowM: onPlan.alongM,
-      distanceFromDetourM: detour == null
-          ? null
-          : projectOnLine(detour.branch, position).distanceM,
+      distanceFromDetourM: _detourDistanceM(
+        detour,
+        position,
+        snapshot.headingDeg,
+      ),
       accuracyM: snapshot.accuracyM,
     );
     _offRouteState = decision.state;
@@ -603,6 +642,7 @@ class NavigationController extends _$NavigationController {
     if (decision.restored && detour != null) {
       _cancelRouting();
       _setDetour(null);
+      _resetDetourProjection();
     }
     if (decision.speakGuidance && decision.guidance != null) _pulse(now);
     if (decision.speakGuidance &&
@@ -642,6 +682,49 @@ class NavigationController extends _$NavigationController {
         }
         _startFullReroute(plan, position, now, fromDeparture: true);
     }
+  }
+
+  /// How far [position] is from the branch of [detour], or `null` when there
+  /// is no detour.
+  ///
+  /// The branch is a route being followed fix by fix exactly as the plan is,
+  /// so it gets the same treatment: its cumulative distances are computed once
+  /// for the detour and the search starts in a window around the last match.
+  /// Another detour, or none, starts that cache over.
+  double? _detourDistanceM(
+    GuidedRoute? detour,
+    LatLng position,
+    double? headingDeg,
+  ) {
+    if (detour == null) {
+      _resetDetourProjection();
+      return null;
+    }
+    if (detour.key != _detourKey) {
+      _detourKey = detour.key;
+      _detourCumulative = cumulativeDistances(detour.branch);
+      _detourSegment = null;
+      _detourProjectionAlongM = null;
+    }
+    final projection = projectOnLineWindowed(
+      detour.branch,
+      position,
+      cumulative: _detourCumulative,
+      lastSegment: _detourSegment,
+      lastAlongM: _detourProjectionAlongM,
+      headingDeg: headingDeg,
+    );
+    _detourSegment = projection.segment;
+    _detourProjectionAlongM = projection.alongM;
+    return projection.distanceM;
+  }
+
+  /// Drops the detour projection cache.
+  void _resetDetourProjection() {
+    _detourKey = null;
+    _detourCumulative = const <double>[];
+    _detourSegment = null;
+    _detourProjectionAlongM = null;
   }
 
   /// Adds the controller's own fields to [progress], which the navigator
@@ -1066,6 +1149,8 @@ class NavigationController extends _$NavigationController {
     }
     _detours++;
     _planAlongM = 0;
+    _planSegment = null;
+    _planProjectionAlongM = null;
     _offRouteState = OffRouteState.onRoute;
     _guidance = null;
     _rejoinAskedOffM = double.infinity;
@@ -1198,6 +1283,9 @@ class NavigationController extends _$NavigationController {
     _planKey = null;
     _machineKey = null;
     _planCumulative = const <double>[];
+    _planSegment = null;
+    _planProjectionAlongM = null;
+    _resetDetourProjection();
     _machinePlanWaypoints = const <LatLng>[];
     _stopAlongs = const <double>[];
     _stopsAhead = const <LatLng>[];

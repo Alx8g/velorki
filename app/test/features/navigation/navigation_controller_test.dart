@@ -1110,6 +1110,48 @@ void main() {
       expect(h.scripted.callCount, greaterThan(asked));
     });
 
+    test(
+      'the detour projection cache is reused, then made again for another',
+      () async {
+        final h = await _NavHarness.create(
+          saved: _savedRoute(),
+          backend: _rejoinBackend(),
+        );
+        await h.follow('route-1');
+        await h.ride(300);
+        await h.driftAway(from: 320);
+        final controller = h.container.read(
+          navigationControllerProvider.notifier,
+        );
+        final first = controller.debugProjectionState();
+        expect(first.detourCumulative, isNotEmpty);
+        expect(first.detourSegment, isNotNull);
+        expect(first.planSegment, isNotNull);
+
+        // Another fix against the same detour uses the same cumulative table:
+        // it is the window around the last segment that moves, not the cache.
+        await h.stray(360, asideM: 1500);
+        final reused = controller.debugProjectionState();
+        expect(
+          identical(reused.detourCumulative, first.detourCumulative),
+          isTrue,
+        );
+
+        final firstDetourKey = h.detour!.key;
+        h.clock.advance(const Duration(seconds: 21));
+        await h.stray(380, asideM: 1500);
+
+        expect(h.detour!.key, isNot(firstDetourKey));
+        final replaced = controller.debugProjectionState();
+        expect(
+          identical(replaced.detourCumulative, first.detourCumulative),
+          isFalse,
+          reason: 'another detour gets cumulative distances of its own',
+        );
+        expect(replaced.detourSegment, isNotNull);
+      },
+    );
+
     test('reaching the plan again drops the branch and carries on', () async {
       final h = await _NavHarness.create(
         saved: _savedRoute(),
@@ -1129,6 +1171,32 @@ void main() {
       expect(h.progress!.offRoute, isFalse);
       expect(h.progress!.alongM, closeTo(700, 5));
       expect(h.speaker.spoken.length, saidSoFar);
+    });
+
+    test('dropping the branch clears its projection cache', () async {
+      final h = await _NavHarness.create(
+        saved: _savedRoute(),
+        backend: _rejoinBackend(),
+      );
+      await h.follow('route-1');
+      await h.ride(300);
+      await h.driftAway(from: 320);
+      final controller = h.container.read(
+        navigationControllerProvider.notifier,
+      );
+      expect(controller.debugProjectionState().detourCumulative, isNotEmpty);
+
+      await h.ride(700);
+
+      expect(h.detour, isNull);
+      final projection = controller.debugProjectionState();
+      expect(projection.detourCumulative, isEmpty);
+      expect(projection.detourSegment, isNull);
+      expect(
+        projection.planSegment,
+        isNotNull,
+        reason: 'the plan itself is still being tracked',
+      );
     });
 
     test(

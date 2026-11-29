@@ -18,6 +18,117 @@ LatLng _at(double alongM, {double asideM = 0}) =>
 /// A straight kilometre north, a point every 100 m.
 List<LatLng> _line() => <LatLng>[for (var i = 0; i <= 10; i++) _at(i * 100.0)];
 
+/// Two kilometres north, a point every 10 m: dense enough that the windowed
+/// projection's sixty-segment reach does not cover the whole line.
+List<LatLng> _denseLine() => <LatLng>[
+  for (var i = 0; i <= 200; i++) _at(i * 10.0),
+];
+
+/// North for 500 m, east for 100 m, then south again: a rectangular U-turn.
+List<LatLng> _uTurnLine() => <LatLng>[
+  for (var i = 0; i <= 5; i++) _at(i * 100.0),
+  _at(500, asideM: 50),
+  _at(500, asideM: 100),
+  for (var i = 4; i >= 0; i--) _at(i * 100.0, asideM: 100),
+];
+
+/// Exactly five hundred metres north and then south again over the same
+/// coordinates, in fifty-metre segments.
+List<LatLng> _outAndBackLine() => <LatLng>[
+  for (var i = 0; i <= 10; i++) _at(i * 50.0),
+  for (var i = 9; i >= 0; i--) _at(i * 50.0),
+];
+
+/// A kilometre north, across [apartM] metres, and a kilometre south again,
+/// in fifty-metre segments on the long legs.
+List<LatLng> _parallelReturnLine(double apartM) => <LatLng>[
+  for (var i = 0; i <= 20; i++) _at(i * 50.0),
+  _at(1000, asideM: apartM),
+  for (var i = 19; i >= 0; i--) _at(i * 50.0, asideM: apartM),
+];
+
+/// The point [east] metres east and [north] metres north of 48°/11°.
+LatLng _xy(double east, double north) => _at(north, asideM: east);
+
+/// Two diamond loops sharing their centre, every side cut into ten segments:
+/// a figure of eight whose crossings are eighty segments apart.
+List<LatLng> _figureEight() {
+  const corners = <(double, double)>[
+    (0, 0),
+    (250, 250),
+    (500, 0),
+    (250, -250),
+    (0, 0),
+    (-250, 250),
+    (-500, 0),
+    (-250, -250),
+    (0, 0),
+  ];
+  final line = <LatLng>[_xy(corners.first.$1, corners.first.$2)];
+  for (var corner = 0; corner < corners.length - 1; corner++) {
+    final from = corners[corner];
+    final to = corners[corner + 1];
+    for (var step = 1; step <= 10; step++) {
+      final t = step / 10;
+      line.add(
+        _xy(from.$1 + (to.$1 - from.$1) * t, from.$2 + (to.$2 - from.$2) * t),
+      );
+    }
+  }
+  return line;
+}
+
+/// The points [alongs] metres along [line].
+List<LatLng> _pointsAlong(List<LatLng> line, Iterable<double> alongs) {
+  final cumulative = cumulativeDistances(line);
+  return <LatLng>[
+    for (final along in alongs) pointAlong(line, cumulative, along),
+  ];
+}
+
+/// Projects [fixes] in order, carrying each result's segment into the next
+/// window exactly as the navigation controller does.
+List<LineProjection> _windowedSeries(List<LatLng> line, List<LatLng> fixes) {
+  final cumulative = cumulativeDistances(line);
+  final projections = <LineProjection>[];
+  int? segment;
+  double? alongM;
+  for (final fix in fixes) {
+    final projection = projectOnLineWindowed(
+      line,
+      fix,
+      cumulative: cumulative,
+      lastSegment: segment,
+      lastAlongM: alongM,
+    );
+    segment = projection.segment;
+    alongM = projection.alongM;
+    projections.add(projection);
+  }
+  return projections;
+}
+
+/// The windowed series is the full projection's answer at every fix, segment
+/// included, for a ride whose geometry leaves no genuine ambiguity.
+void _expectWindowedMatchesFull(List<LatLng> line, List<LatLng> fixes) {
+  final cumulative = cumulativeDistances(line);
+  final windowed = _windowedSeries(line, fixes);
+  for (var i = 0; i < fixes.length; i++) {
+    final full = projectOnLine(line, fixes[i], cumulative: cumulative);
+    expect(windowed[i].segment, full.segment, reason: 'segment at fix $i');
+    expect(
+      windowed[i].distanceM,
+      closeTo(full.distanceM, 0.01),
+      reason: 'distance at fix $i',
+    );
+    expect(
+      windowed[i].alongM,
+      closeTo(full.alongM, 0.01),
+      reason: 'along at fix $i',
+    );
+  }
+}
+
 void main() {
   test('the cumulative distances follow the line', () {
     final cumulative = cumulativeDistances(_line());
@@ -46,6 +157,267 @@ void main() {
 
     expect(projection.distanceM, double.infinity);
     expect(projection.alongM, 0);
+  });
+
+  group('projectOnLineWindowed', () {
+    test('with no prior segment it is the full projection', () {
+      final line = _denseLine();
+      final cumulative = cumulativeDistances(line);
+      final fix = _at(1370, asideM: 25);
+
+      final full = projectOnLine(line, fix, cumulative: cumulative);
+      final windowed = projectOnLineWindowed(line, fix, cumulative: cumulative);
+
+      expect(windowed.segment, full.segment);
+      expect(windowed.distanceM, closeTo(full.distanceM, 0.01));
+      expect(windowed.alongM, closeTo(full.alongM, 0.01));
+    });
+
+    test('matches the full projection on ordinary forward riding', () {
+      final line = _denseLine();
+      final fixes = <LatLng>[
+        _at(80),
+        _at(145, asideM: 8),
+        _at(230, asideM: -12),
+        _at(410, asideM: 15),
+        _at(700),
+      ];
+
+      _expectWindowedMatchesFull(line, fixes);
+    });
+
+    test('matches the full projection around a U-turn', () {
+      final line = _uTurnLine();
+      final fixes = _pointsAlong(line, const <double>[
+        120,
+        470,
+        540,
+        610,
+        930,
+        1300,
+      ]);
+
+      _expectWindowedMatchesFull(line, fixes);
+    });
+
+    test('matches the full projection on a figure of eight away from its '
+        'crossing', () {
+      final line = _figureEight();
+      final fixes = _pointsAlong(line, const <double>[
+        180,
+        500,
+        900,
+        1200,
+        1600,
+        2000,
+        2500,
+      ]);
+
+      _expectWindowedMatchesFull(line, fixes);
+    });
+
+    test(
+      'at the figure-of-eight crossing it stays on the pass being ridden',
+      () {
+        final line = _figureEight();
+        final cumulative = cumulativeDistances(line);
+        // The centre is a point of the line at segments 0, 40 and 80. A full
+        // scan ties and keeps the first pass; the rider is on the second.
+        final centreAlong = cumulative[40];
+        final fixes = _pointsAlong(line, <double>[
+          centreAlong - 120,
+          centreAlong - 30,
+          centreAlong,
+        ]);
+
+        final windowed = _windowedSeries(line, fixes);
+        final fullAtCentre = projectOnLine(
+          line,
+          fixes.last,
+          cumulative: cumulative,
+        );
+
+        expect(fullAtCentre.segment, 0);
+        expect(windowed.last.segment, isIn(<int>[39, 40]));
+        expect(windowed.last.alongM, closeTo(centreAlong, 0.01));
+        expect(windowed.last.distanceM, lessThan(0.01));
+      },
+    );
+
+    test('matches the full projection through an off-route excursion and '
+        'back', () {
+      final line = _denseLine();
+      final fixes = <LatLng>[
+        _at(105),
+        _at(205),
+        _at(305, asideM: 150),
+        _at(415, asideM: 150),
+        _at(505, asideM: 80),
+        _at(605, asideM: 20),
+      ];
+
+      _expectWindowedMatchesFull(line, fixes);
+    });
+
+    test('finds the rider again after a jump ahead beyond the window', () {
+      final line = _denseLine();
+      // Nine hundred metres ahead: the metre-sized local window ends well
+      // behind the second fix, so only the whole-line fallback can be right
+      // here.
+      final fixes = _pointsAlong(line, const <double>[100, 1000, 1060]);
+
+      _expectWindowedMatchesFull(line, fixes);
+      expect(_windowedSeries(line, fixes)[1].segment, greaterThan(90));
+    });
+
+    test('an exact reversed overlap advances onto the return leg', () {
+      final line = _outAndBackLine();
+      const alongs = <double>[350, 450, 500, 550, 600, 700, 900];
+
+      final windowed = _windowedSeries(line, _pointsAlong(line, alongs));
+
+      for (var i = 0; i < alongs.length; i++) {
+        expect(
+          windowed[i].alongM,
+          closeTo(alongs[i], 0.1),
+          reason: 'fix $i must not walk back down the outward leg',
+        );
+        expect(windowed[i].distanceM, lessThan(0.01));
+      }
+    });
+
+    test('continuity decides a near tie against a slightly closer pass', () {
+      // The return leg is five millimetres from the outward one. Noise has
+      // put the fix four millimetres from the return leg and only one from
+      // the outward one, but that is still the same place as far as the
+      // projection is concerned; continuity, not the noise, decides it.
+      final line = <LatLng>[
+        for (var i = 0; i <= 10; i++) _xy(0.005, i * 50.0),
+        _xy(0, 500),
+        for (var i = 9; i >= 0; i--) _xy(0, i * 50.0),
+      ];
+      final cumulative = cumulativeDistances(line);
+      final turnAlong = cumulative[11];
+
+      final projection = projectOnLineWindowed(
+        line,
+        _xy(0.004, 450),
+        cumulative: cumulative,
+        lastSegment: 10,
+        lastAlongM: turnAlong,
+      );
+
+      expect(projection.segment, greaterThanOrEqualTo(11));
+      expect(projection.alongM, closeTo(turnAlong + 50, 0.1));
+    });
+
+    test('a real reversal on an overlap is not forced forward', () {
+      final line = _outAndBackLine();
+      // Still on the outward leg, the rider turns round early and comes back
+      // fifty metres. The return leg is much further ahead along the route,
+      // so the smaller backwards move is the honest continuity match.
+      final fixes = _pointsAlong(line, const <double>[400, 350]);
+
+      final windowed = _windowedSeries(line, fixes);
+
+      expect(windowed.first.alongM, closeTo(400, 0.1));
+      expect(windowed.last.alongM, closeTo(350, 0.1));
+    });
+
+    test('a course breaks an exact overlap tie before there is history', () {
+      final line = _outAndBackLine();
+      final cumulative = cumulativeDistances(line);
+      final fix = _pointsAlong(line, const <double>[550]).single;
+
+      final projection = projectOnLineWindowed(
+        line,
+        fix,
+        cumulative: cumulative,
+        headingDeg: 180,
+      );
+
+      expect(projection.alongM, closeTo(550, 0.1));
+    });
+
+    test('a jump onto a parallel return leg twenty metres away is found at '
+        'once', () {
+      final line = _parallelReturnLine(20);
+      // From 300 m on the outward leg to the point opposite 500 m on the
+      // return leg: 1520 m along the route, far outside the local window but
+      // only twenty metres from the leg the rider was on.
+      final fixes = _pointsAlong(line, const <double>[300, 1520]);
+
+      final windowed = _windowedSeries(line, fixes);
+
+      expect(windowed.first.alongM, closeTo(300, 0.1));
+      expect(windowed.last.alongM, closeTo(1520, 0.1));
+      expect(windowed.last.distanceM, lessThan(0.01));
+    });
+
+    test('a tight switchback keeps moving onto its return leg', () {
+      final line = _parallelReturnLine(15);
+      const alongs = <double>[300, 950, 1005, 1030, 1200, 1500];
+
+      final windowed = _windowedSeries(line, _pointsAlong(line, alongs));
+
+      for (var i = 0; i < alongs.length; i++) {
+        expect(windowed[i].alongM, closeTo(alongs[i], 0.1), reason: 'fix $i');
+      }
+    });
+
+    test('the figure of eight continues past its crossing', () {
+      final line = _figureEight();
+      final cumulative = cumulativeDistances(line);
+      final centreAlong = cumulative[40];
+      final alongs = <double>[
+        centreAlong - 30,
+        centreAlong,
+        centreAlong + 30,
+        centreAlong + 120,
+      ];
+
+      final windowed = _windowedSeries(line, _pointsAlong(line, alongs));
+
+      for (var i = 0; i < alongs.length; i++) {
+        expect(windowed[i].alongM, closeTo(alongs[i], 0.1), reason: 'fix $i');
+      }
+    });
+
+    test('empty, one-point and two-point lines project safely', () {
+      final empty = projectOnLineWindowed(
+        const <LatLng>[],
+        _at(0),
+        lastSegment: 0,
+        lastAlongM: 0,
+      );
+      expect(empty.distanceM, double.infinity);
+      expect(empty.segment, -1);
+      expect(empty.snapped, isNull);
+
+      final singlePoint = _at(0);
+      final single = projectOnLineWindowed(
+        <LatLng>[singlePoint],
+        _at(0, asideM: 12),
+        lastSegment: 0,
+        lastAlongM: 0,
+      );
+      expect(single.distanceM, closeTo(12, 0.5));
+      expect(single.alongM, 0);
+      expect(single.segment, 0);
+      expect(single.snapped, singlePoint);
+
+      final twoPoints = <LatLng>[_at(0), _at(100)];
+      final two = projectOnLineWindowed(
+        twoPoints,
+        _at(60, asideM: 4),
+        lastSegment: 0,
+        lastAlongM: 20,
+      );
+      expect(two.distanceM, closeTo(4, 0.5));
+      expect(two.alongM, closeTo(60, 0.5));
+      expect(two.segment, 0);
+      expect(two.snapped, isNotNull);
+    });
   });
 
   test('only the waypoints ahead of the rider are still to be visited', () {

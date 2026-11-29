@@ -5,6 +5,7 @@ import 'package:velorki_geo/velorki_geo.dart';
 
 import '../domain/navigation_progress.dart';
 import 'off_route_thresholds.dart';
+import 'route_geometry.dart';
 
 /// How far past a turn the rider has to be before it counts as taken.
 const double _passedMarginM = 15;
@@ -54,13 +55,16 @@ class TurnNavigator {
     _announcedTurns = _turns.where(_announced).toList(growable: false);
     // A rider handed back to the plan after a detour is already well along
     // it; without this the first fix would be matched against the start.
-    if (resumeAlongM > 0) {
+    if (resumeAlongM > 0 && _line.length > 1) {
+      final resume = math.min(resumeAlongM, _cumulative.last);
       for (var i = 0; i < _cumulative.length - 1; i++) {
-        if (_cumulative[i + 1] >= resumeAlongM) {
+        if (_cumulative[i + 1] >= resume) {
           _lastSegment = i;
           break;
         }
       }
+      _lastSegment ??= _line.length - 2;
+      _lastAlongM = resume;
     }
   }
 
@@ -73,8 +77,13 @@ class TurnNavigator {
   /// The subset of [_turns] the rider is told about.
   late final List<TurnHint> _announcedTurns;
 
-  /// The segment the last fix was matched to, the middle of the next search.
-  int _lastSegment = 0;
+  /// The segment and exact along-route position the last fix was matched to,
+  /// the middle of the next search. The exact position matters where the
+  /// route overlaps itself: segment starts are too coarse to tell a small
+  /// move forward on the return leg from a small move backwards on the
+  /// outward one.
+  int? _lastSegment;
+  double? _lastAlongM;
 
   /// Stray fixes in a row so far, and when the run of them started.
   int _strayCount = 0;
@@ -97,16 +106,19 @@ class TurnNavigator {
   /// [accuracyM] is the horizontal accuracy the fix came with, in metres, and
   /// widens both thresholds with it — see [strayThresholdM] and
   /// [snapThresholdM]. Unknown accuracy leaves the base distances standing.
+  /// [headingDeg] is the fix's course over ground, used only to break ties
+  /// between overlapping legs.
   NavigationProgress update(
     LatLng position, {
     DateTime? now,
     double? accuracyM,
+    double? headingDeg,
   }) {
     if (_line.isEmpty) return const NavigationProgress();
 
     final strayM = strayThresholdM(accuracyM);
     final snapM = snapThresholdM(accuracyM);
-    final match = _snap(position, strayM);
+    final match = _snap(position, headingDeg);
     final alongM = match.alongM;
 
     if (match.distanceM > strayM) {
@@ -176,70 +188,29 @@ class TurnNavigator {
 
   /// Finds the point of the route nearest to [position].
   ///
-  /// Looks in a window around the last match first, which is both faster and
-  /// right where a route crosses itself. Only when that match is farther than
-  /// [strayM] from the line does it fall back to the whole route, so a rider
-  /// who jumped ahead (or restarted mid-route) is found again.
-  _Match _snap(LatLng position, double strayM) {
+  /// The shared windowed projection carries the continuity state that keeps
+  /// crossings and overlapping passes stable, and falls back to the whole
+  /// route itself when the local answer cannot be trusted.
+  _Match _snap(LatLng position, double? headingDeg) {
     if (_line.length == 1) {
       return _Match(0, haversineMeters(position, _line.first), 0, _line.first);
     }
-    final segments = _line.length - 1;
-    final from = math.max(0, _lastSegment - 5);
-    final to = math.min(segments - 1, _lastSegment + 60);
-    var best = _search(position, from, to);
-    if (best.distanceM > strayM) {
-      final whole = _search(position, 0, segments - 1);
-      if (whole.distanceM < best.distanceM) best = whole;
-    }
-    _lastSegment = best.segment;
-    return best;
-  }
-
-  /// How much of a jump along the route, in metres, weighs like one metre
-  /// of distance from it when two segments fit a fix about equally well.
-  /// Keeps a loop's start from being matched to its end, and a route that
-  /// doubles back from flipping between its two passes.
-  static const double _jumpWeight = 0.05;
-
-  _Match _search(LatLng position, int from, int to) {
-    var bestSegment = from;
-    var bestDistance = double.infinity;
-    var bestScore = double.infinity;
-    var bestAlong = _cumulative[from];
-    var bestSnapped = _line[from];
-    final lastAlong = _cumulative[_lastSegment];
-    for (var i = from; i <= to; i++) {
-      final a = _line[i];
-      final b = _line[i + 1];
-      // A local flat-earth frame around the segment start: longitude shrinks
-      // with the cosine of the latitude, latitude is left as it is. Good to a
-      // fraction of a metre over the few hundred metres of one segment.
-      final kx = math.cos(a.lat * math.pi / 180);
-      final abx = (b.lon - a.lon) * kx;
-      final aby = b.lat - a.lat;
-      final apx = (position.lon - a.lon) * kx;
-      final apy = position.lat - a.lat;
-      final lengthSquared = abx * abx + aby * aby;
-      final t = lengthSquared == 0
-          ? 0.0
-          : ((apx * abx + apy * aby) / lengthSquared).clamp(0.0, 1.0);
-      final snapped = LatLng(
-        a.lat + (b.lat - a.lat) * t,
-        a.lon + (b.lon - a.lon) * t,
-      );
-      final distance = haversineMeters(position, snapped);
-      final along = _cumulative[i] + (_cumulative[i + 1] - _cumulative[i]) * t;
-      final score = distance + _jumpWeight * (along - lastAlong).abs();
-      if (score < bestScore) {
-        bestScore = score;
-        bestDistance = distance;
-        bestSegment = i;
-        bestAlong = along;
-        bestSnapped = snapped;
-      }
-    }
-    return _Match(bestSegment, bestDistance, bestAlong, bestSnapped);
+    final projection = projectOnLineWindowed(
+      _line,
+      position,
+      cumulative: _cumulative,
+      lastSegment: _lastSegment,
+      lastAlongM: _lastAlongM,
+      headingDeg: headingDeg,
+    );
+    _lastSegment = projection.segment;
+    _lastAlongM = projection.alongM;
+    return _Match(
+      projection.segment,
+      projection.distanceM,
+      projection.alongM,
+      projection.snapped ?? pointAlong(_line, _cumulative, projection.alongM),
+    );
   }
 }
 
