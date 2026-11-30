@@ -103,7 +103,7 @@
   assign   downhillCFshift   0.0 # prioritizing/penalizing of up/downhills, based on length, not elevation
 
   assign    pass1coefficient 1.8
-  assign    pass2coefficient 0
+  assign    pass2coefficient 1 # velorki: upstream 0. Up to 1 the second pass is still the correct search (docs/developers/algorithm.md upstream) and looks at fewer roads
 
   assign   use_proposed_cn        1 # 0 as default, considers proposed cycle networks as unmarked but valid cycleroutes.
   assign   considerTurnRestrictions = true  #v2.5.11

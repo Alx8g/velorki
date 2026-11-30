@@ -24,6 +24,8 @@
 
 ---context:global   # following code refers to global config
 
+assign pass2coefficient 1 # velorki: upstream 0. Up to 1 the second pass is still the correct search (docs/developers/algorithm.md upstream) and looks at fewer roads
+
 # Bike profile
 assign validForBikes = true
 

@@ -13,6 +13,8 @@
 
 ---context:global
 
+assign pass2coefficient 1 # velorki: upstream 0. Up to 1 the second pass is still the correct search (docs/developers/algorithm.md upstream) and looks at fewer roads
+
 assign turnInstructionRoundabouts true # %turnInstructionRoundabouts% | Special turn-by-turn directions for roundabouts | boolean
 assign considerTurnRestrictions true
 assign turnInstructionMode 1 # %turnInstructionMode% | Mode for the generated turn-by-turn directions | [0=none, 1=auto-choose, 2=locus-style, 3=osmand-style, 4=comment-style, 5=gpsies-style, 6=oruxmaps-style]

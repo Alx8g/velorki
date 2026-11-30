@@ -49,7 +49,11 @@ the same name with a short header and a few lines changed, every one marked
 `velorki:`: riding the wrong way down a small one-way street costs about as
 much as on a primary road (upstream treats it as pushing, +4), and a pavement
 a bicycle is not let onto (`footway=sidewalk` without `bicycle=yes`) costs
-about three times what upstream charges. They are what the app asks the
+about three times what upstream charges. The second search pass runs with
+`pass2coefficient 1` (upstream 0): still a correct search by upstream's own
+notes (`docs/developers/algorithm.md`), it looks at fewer roads. Over 482
+random routes in seven regions it took 15 % less time; 469 came out the same
+bytes, the other 13 within 0.17 % of the cost, either way. They are what the app asks the
 router for (`RouteProfile.engineName`); saved routes still store the upstream
 name. The upstream files beside them stay byte-identical, so the oracle
 corpus, which only uses those, is untouched. `app/assets/brouter/profiles/`
