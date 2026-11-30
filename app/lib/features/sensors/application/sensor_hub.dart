@@ -11,6 +11,13 @@ part 'sensor_hub.g.dart';
 
 final Logger _log = Logger('velorki.sensors');
 
+/// The clock sensor freshness is judged against.
+///
+/// A provider so tests can wind time forward without waiting out real seconds,
+/// the same reason the watch bridge has one.
+@Riverpod(keepAlive: true)
+DateTime Function() sensorClock(Ref ref) => DateTime.now;
+
 /// Every paired sensor, resolved into one reading per kind.
 ///
 /// Sources register themselves here and the hub decides which of them a rider
@@ -89,17 +96,8 @@ class SensorHub extends _$SensorHub {
     _publish(reading.at);
   }
 
-  /// The instant the resolution is made against when no reading supplies one:
-  /// the newest reading the hub holds, or the wall clock while it holds none.
-  DateTime _now() {
-    DateTime? newest;
-    for (final readings in _latest.values) {
-      for (final reading in readings.values) {
-        if (newest == null || reading.at.isAfter(newest)) newest = reading.at;
-      }
-    }
-    return newest ?? DateTime.now();
-  }
+  /// The instant the resolution is made against when no reading supplies one.
+  DateTime _now() => ref.read(sensorClockProvider)();
 
   void _publish(DateTime now) {
     final winners = <SensorKind, SensorReading>{};

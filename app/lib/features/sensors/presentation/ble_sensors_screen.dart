@@ -47,13 +47,22 @@ class BleSensorsScreen extends ConsumerStatefulWidget {
   ConsumerState<BleSensorsScreen> createState() => _BleSensorsScreenState();
 }
 
-class _BleSensorsScreenState extends ConsumerState<BleSensorsScreen> {
+class _BleSensorsScreenState extends ConsumerState<BleSensorsScreen>
+    with WidgetsBindingObserver {
   /// What the scan has heard so far, newest reading of each device.
   final Map<String, BleAdvertisement> _found = <String, BleAdvertisement>{};
 
   StreamSubscription<BleAdvertisement>? _scan;
   Timer? _scanTimer;
   bool _scanning = false;
+
+  /// Freshness is a wall-clock fact, so a sensor that falls silent needs a
+  /// rebuild even though its silence itself never arrives as a packet. The
+  /// timer is one shot at the earliest reading's staleness deadline rather
+  /// than a poll, and it is stopped while the app is not active.
+  Timer? _freshnessTimer;
+  int? _freshnessDeadlineUs;
+  bool _appActive = true;
 
   /// The device being connected to for its services, while a tap is pairing.
   String? _pairing;
@@ -67,10 +76,13 @@ class _BleSensorsScreenState extends ConsumerState<BleSensorsScreen> {
   void initState() {
     super.initState();
     _live = ref.read(bleLiveProvider)..acquire();
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _cancelFreshnessTimer();
     _scanTimer?.cancel();
     unawaited(_scan?.cancel());
     _live.release();
@@ -78,8 +90,25 @@ class _BleSensorsScreenState extends ConsumerState<BleSensorsScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _appActive = true;
+      // The freshness clock went on while the app was away, so the first
+      // frame back has to judge the readings against it again.
+      if (mounted) setState(() {});
+      return;
+    }
+    _appActive = false;
+    _cancelFreshnessTimer();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final sensors = ref.watch(sensorHubProvider);
+    final now = ref.watch(sensorClockProvider)();
+    final fresh = sensors.readingsAt(now);
+    _syncFreshnessTimer(fresh, now);
     final paired = ref.watch(pairedSensorsProvider);
     final pairedIds = <String>{for (final sensor in paired) sensor.id};
     final found = <BleAdvertisement>[
@@ -152,6 +181,42 @@ class _BleSensorsScreenState extends ConsumerState<BleSensorsScreen> {
         ],
       ),
     );
+  }
+
+  /// Keeps the screen moving while anything fresh can go stale, with one
+  /// timer for the earliest deadline rather than a poll. The timer is stopped
+  /// again as soon as nothing is being shown, and while the app is inactive.
+  void _syncFreshnessTimer(SensorSnapshot snapshot, DateTime now) {
+    DateTime? earliest;
+    for (final kind in SensorKind.values) {
+      final at = snapshot.timestampOf(kind);
+      if (at != null && (earliest == null || at.isBefore(earliest))) {
+        earliest = at;
+      }
+    }
+    final deadline = !_appActive || earliest == null
+        ? null
+        : earliest.add(sensorStaleness);
+    if (deadline == null) {
+      _cancelFreshnessTimer();
+      return;
+    }
+
+    final deadlineUs = deadline.microsecondsSinceEpoch;
+    if (_freshnessTimer != null && _freshnessDeadlineUs == deadlineUs) return;
+    _cancelFreshnessTimer();
+    _freshnessDeadlineUs = deadlineUs;
+    final wait = deadline.difference(now) + const Duration(milliseconds: 1);
+    _freshnessTimer = Timer(wait.isNegative ? Duration.zero : wait, () {
+      _freshnessTimer = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  void _cancelFreshnessTimer() {
+    _freshnessTimer?.cancel();
+    _freshnessTimer = null;
+    _freshnessDeadlineUs = null;
   }
 
   /// Asks for what a scan needs and then listens for [bleScanDuration].
@@ -314,7 +379,9 @@ class _PairedTile extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final status =
         ref.watch(bleSourcesProvider)[sensor.id] ?? BleLinkStatus.off;
-    final snapshot = ref.watch(sensorHubProvider).readingsAt(DateTime.now());
+    final snapshot = ref
+        .watch(sensorHubProvider)
+        .readingsAt(ref.watch(sensorClockProvider)());
     final live = snapshot.liveSourceIds.contains(bleSensorSourceId(sensor.id));
     final readings = live
         ? _readings(l10n, ref.watch(unitSystemProvider), snapshot)
