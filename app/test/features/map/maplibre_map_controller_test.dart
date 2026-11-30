@@ -1665,6 +1665,43 @@ void main() {
     });
 
     test(
+      'ten updates during a suspended write are one follow-up write',
+      () async {
+        final ops = RecordingStyleOps();
+        final adapter = _adapter(ops);
+        await adapter.attachToStyle();
+        ops.clearCalls();
+        final gate = Completer<void>();
+        ops.nextSetGeoJsonSourceGate = gate;
+
+        final writes = <Future<void>>[
+          adapter.setTrackLine(const <LatLng>[
+            LatLng(47, 8),
+            LatLng(47.0001, 8),
+          ]),
+        ];
+        await pumpEventQueue();
+        for (var i = 1; i <= 10; i++) {
+          writes.add(
+            adapter.appendTrackLine(<LatLng>[LatLng(47.0001 + i * 0.0001, 8)]),
+          );
+        }
+        gate.complete();
+        await Future.wait(writes);
+
+        final trackWrites = ops
+            .callsNamed('setGeoJsonSource')
+            .where((c) => c.id == MapLayerIds.trackSource)
+            .toList();
+        expect(trackWrites, hasLength(2));
+        expect(
+          trackWrites.map((c) => _lineCoordinates(c.geojson!).length).toList(),
+          <int>[2, 12],
+        );
+      },
+    );
+
+    test(
       'appending rewrites only the short tail and renders every point',
       () async {
         final ops = RecordingStyleOps();

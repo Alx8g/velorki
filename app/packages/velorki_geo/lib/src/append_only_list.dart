@@ -10,15 +10,15 @@ import 'dart:collection';
 /// whole track every second.
 final class AppendOnlyList<E> extends ListBase<E> {
   /// Creates an empty list with a series of its own.
-  AppendOnlyList() : this._(<E>[], 0, Object(), 0);
+  AppendOnlyList() : this._(<E>[], 0, Object());
 
   /// Creates a list of [values], copying them once.
   factory AppendOnlyList.of(Iterable<E> values) {
     final backing = values.toList(growable: true);
-    return AppendOnlyList._(backing, backing.length, Object(), 0);
+    return AppendOnlyList._(backing, backing.length, Object());
   }
 
-  AppendOnlyList._(this._backing, this._length, this.series, this.revision);
+  AppendOnlyList._(this._backing, this._length, this.series);
 
   final List<E> _backing;
   final int _length;
@@ -31,9 +31,6 @@ final class AppendOnlyList<E> extends ListBase<E> {
   /// consumer can tell "the same track grew" from "another track replaced
   /// it" without comparing every point.
   final Object series;
-
-  /// How many appends produced this view; unchanged for an empty append.
-  final int revision;
 
   @override
   int get length => _length;
@@ -60,7 +57,6 @@ final class AppendOnlyList<E> extends ListBase<E> {
       backing,
       _length + 1,
       identical(backing, _backing) ? series : Object(),
-      revision + 1,
     );
   }
 
@@ -77,7 +73,6 @@ final class AppendOnlyList<E> extends ListBase<E> {
       backing,
       _length + additions.length,
       identical(backing, _backing) ? series : Object(),
-      revision + 1,
     );
   }
 

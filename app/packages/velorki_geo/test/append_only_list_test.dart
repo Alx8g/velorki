@@ -11,7 +11,6 @@ void main() {
     expect(one, <int>[1]);
     expect(three, <int>[1, 2, 3]);
     expect(three.series, same(one.series));
-    expect(three.revision, one.revision + 1);
   });
 
   test('an empty append keeps the same object', () {

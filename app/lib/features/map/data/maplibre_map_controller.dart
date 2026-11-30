@@ -1091,7 +1091,10 @@ class MaplibreMapControllerAdapter implements MapController {
   bool _trackColoured = false;
   // Track writes are serialised and coalesced: snapshots arrive faster than
   // a platform write may answer, and only the newest state is worth drawing.
-  Future<void> _trackQueue = Future<void>.value();
+  bool _trackWriteRunning = false;
+  bool _trackWriteDirty = false;
+  int _trackWriteVersion = 0;
+  final Map<int, Completer<void>> _trackWriteWaiters = <int, Completer<void>>{};
   Object? _renderedTrackSeries;
   int _renderedTrackLength = 0;
   final Map<int, LiveTrackPart> _renderedTrackParts = <int, LiveTrackPart>{};
@@ -2694,18 +2697,65 @@ class MaplibreMapControllerAdapter implements MapController {
     return _queuedTrackWrite();
   }
 
-  /// Serialises track writes. Every pass reads the newest [_track] rather
-  /// than the list its call arrived with, so a queue of one-second snapshots
-  /// collapses into the one write that matters.
+  /// Serialises track writes single-flight. Updates that arrive while one
+  /// pass is on the platform channel set [_trackWriteDirty]; the pass then
+  /// runs once more for all of them, reading the newest state rather than
+  /// the list any one call arrived with.
   Future<void> _queuedTrackWrite() {
-    final next = _trackQueue.then((_) => _writeDesiredTrack());
-    _trackQueue = next.catchError((Object _) {});
-    return next;
+    final version = ++_trackWriteVersion;
+    final completer = Completer<void>();
+    _trackWriteWaiters[version] = completer;
+    _trackWriteDirty = true;
+    if (!_trackWriteRunning) {
+      _trackWriteRunning = true;
+      unawaited(_writeTrackQueue());
+    }
+    return completer.future;
+  }
+
+  Future<void> _writeTrackQueue() async {
+    try {
+      while (_trackWriteDirty) {
+        _trackWriteDirty = false;
+        final version = _trackWriteVersion;
+        try {
+          await _writeDesiredTrack();
+          _completeTrackWrites(version);
+        } on Object catch (error, stackTrace) {
+          _completeTrackWrites(version, error: error, stackTrace: stackTrace);
+        }
+      }
+    } finally {
+      _trackWriteRunning = false;
+    }
+  }
+
+  /// Completes every queued write up to [throughVersion]: later ones are
+  /// states a pass already under way did not draw, so they wait for the
+  /// follow-up their dirty flag caused.
+  void _completeTrackWrites(
+    int throughVersion, {
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    final completed = _trackWriteWaiters.keys
+        .where((version) => version <= throughVersion)
+        .toList();
+    for (final version in completed) {
+      final completer = _trackWriteWaiters.remove(version)!;
+      if (error == null) {
+        completer.complete();
+      } else {
+        completer.completeError(error, stackTrace);
+      }
+    }
   }
 
   Future<void> _writeDesiredTrack({int? styleEpoch}) async {
     if (!_attached || _disposed) return;
     final epoch = styleEpoch ?? _styleEpoch;
+    final track = _track;
+    final segments = _trackSegments;
     final hasTrackSource = await _hasSource(MapLayerIds.trackSource);
     if (!_styleWriteCurrent(epoch)) return;
     if (hasTrackSource == false) {
@@ -2721,7 +2771,7 @@ class MaplibreMapControllerAdapter implements MapController {
       }
       return;
     }
-    if (_trackSegments.isNotEmpty) {
+    if (segments.isNotEmpty) {
       if (!await _removeTrackPartLevels(epoch)) return;
       if (!_styleWriteCurrent(epoch)) return;
       _renderedTrackSeries = null;
@@ -2731,19 +2781,18 @@ class MaplibreMapControllerAdapter implements MapController {
       if (!_styleWriteCurrent(epoch)) return;
       await _writeBaseSource(
         MapLayerIds.trackSource,
-        trackSegmentsFeatureCollection(_trackSegments),
+        trackSegmentsFeatureCollection(segments),
         styleEpoch: epoch,
       );
       return;
     }
-    await _writeTrackLine(epoch);
+    await _writeTrackLine(track, epoch);
   }
 
   /// Writes the plain live line: immutable power-of-two parts for what is
   /// committed, only the short tail again for an ordinary fix.
-  Future<void> _writeTrackLine(int epoch) async {
+  Future<void> _writeTrackLine(AppendOnlyList<LatLng> track, int epoch) async {
     if (!_styleWriteCurrent(epoch)) return;
-    final track = _track;
     var replaced = false;
     if (_renderedTrackSeries != track.series) {
       if (!await _removeTrackPartLevels(epoch)) return;
