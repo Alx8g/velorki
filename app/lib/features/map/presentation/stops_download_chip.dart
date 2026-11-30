@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 
 import '../../../l10n/generated/app_localizations.dart';
+import '../../planner/presentation/route_format.dart';
 import '../../shared/presentation/stat_tile.dart';
 
 /// The chip over the map while stops are switched on but the area they are
 /// wanted in is not downloaded, so there are none to show: it says so, and
-/// a tap downloads the area on screen, and while that runs the chip says so.
+/// a tap downloads the area on screen, and while that runs the chip says so,
+/// with how far it is as a number where that is known: on a slow network the
+/// ring alone hardly moves.
 class StopsDownloadChip extends StatelessWidget {
   /// Creates the chip; [onDownload] starts the download, and [onClose], where
   /// given, puts a close button at its end. While [downloading] the chip says
@@ -94,6 +97,17 @@ class StopsDownloadChip extends StatelessWidget {
                         color: theme.colorScheme.onSurface,
                       ),
                     ),
+                    if (downloading && progress != null)
+                      Text(
+                        // Rounded down, so the chip never says 100 % while
+                        // the last bytes are still on their way.
+                        formatPercent(l10n, (progress! * 100).floor() / 100),
+                        key: const ValueKey('download-percent'),
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
                     if (!downloading)
                       Text(
                         actionLabel ?? l10n.mapStopsDownload,
