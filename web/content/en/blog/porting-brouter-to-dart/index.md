@@ -2,6 +2,7 @@
 title: Porting BRouter to Dart, and proving it routes the same
 description: How Velorki runs the BRouter bike router on iOS, Android and in the browser, ported from Java to Dart, with 224 recorded routes that prove it routes the same.
 date: 2026-11-14
+updated: 2026-11-30
 author: steffen
 category: engineering
 image: cover.png
@@ -102,6 +103,37 @@ Recording the corpus also turned up a few oddities in BRouter itself. Some encod
 On my laptop the port runs at about half the speed of a warmed-up JVM. A 67 km trekking route across Madeira takes 0.74 seconds when compiled ahead of time, which is how the release app runs. A later performance pass made long routes 10 to 20 % faster, and I only kept a change if every corpus case stayed identical. Memory peaks at about 76 MB for the whole run, including the worker isolate the app routes in.
 
 ![Bar chart of routing times on a laptop: a 3.6 km route takes 72 ms in the Dart port and 33 ms on the JVM, a 5.9 km route with an avoided area 74 ms and 37 ms, a 9.9 km round trip 410 ms and 204 ms.](speed.png)
+
+## Making it faster
+
+Half the speed of the JVM is fine for a 10 km ride, but on a slow phone a long route or a loop search takes a while. So I went back to it in November, this time on an arm64 Mac, where the 67 km Madeira route took 570 ms against 276 ms on the JVM.
+
+The first lesson was to profile the code the phone actually runs. My earlier profiles came from the Dart VM's JIT, and they pointed at the float emulation as the main cost. Compiled ahead of time and sampled with macOS's `sample`, the float rounding turned out to be 3 to 4 % of the time. The real costs were in places I had not looked at:
+
+- The ahead-of-time compiler did not inline small helpers such as `i32` or the bit decoder's `decodeBit` into the large cost and decoding functions, so every one of them was a real call. Marking them with `@pragma('vm:prefer-inline')` took 12 % off.
+- `int.toDouble()` compiled to a call that boxes the integer and allocates the result on the heap, 20 times per way section. Writing `v + 0.0` instead compiles to a single instruction and gives the same value. That was another 5 %.
+- The `Float32List` round trip from the code above goes through memory. Putting the value in a SIMD lane, `Float32x4.splat(v).x`, rounds it the same way and stays in registers. The web build keeps the list, because there a `Float32x4` is an object of its own. A test holds the two to the same bits over three million values.
+- The search's priority queue stored its entries in a typed list, and every store checked the type again. An untyped list with a cast on the way out took 3 % off.
+
+Together that made routes 18 to 23 % faster, and the Madeira route came down to about 440 ms. As before, a change only stayed when all 224 recorded routes came out byte for byte the same.
+
+The second idea was about work the router repeats. BRouter computes a route in several passes, and each pass builds its own graph of the road network, decoding every map cell it needs from the tile's compressed format. A cell that two passes need gets decoded twice. On my test routes in the Java original, decoding took about a third of the routing time, and 36 to 44 % of the decoded bytes were such repeats.
+
+I wanted this one in BRouter itself rather than only in my port, so I built it in Java first. The decoder wrote down what it decoded, and the next pass built the cell from that record without touching the bit stream again. On my test routes on Madeira and Iceland that made the Java router 6 to 17 % faster and the Dart port up to 13 %, with identical output on all 224 requests, and I opened [pull request #1015](https://github.com/abrensch/brouter/pull/1015) upstream.
+
+BRouter's author, Arndt Brenschede, was not convinced. He pointed out that I had looked at speed and ignored memory, and that capping the records limits what they can gain. So I measured what I should have measured before: longer routes, a dense city, and the smallest heap each route completes in.
+
+He was right. From about 100 km up to a 1,209 km leg from Hamburg to Milan, the change gained nothing and needed 7 to 9 MB more memory, 10 to 18 MB in the Dart port. Long routes repeat a smaller share of their decoding, 12 to 33 % of the bytes, and the records are capped. Short routes through Manhattan gained nothing in Dart either, most likely because a dense city fills the cap within a few kilometres. What was left was a gain on short routes in sparse places, which are fast already. I closed the pull request and took the change out of the port again.
+
+My test routes were the wrong ones. Two small islands made a narrow gain look general, and the routes that actually feel slow, in cities and over long distances, were not among them.
+
+| 67 km Madeira route, arm64 Mac | Time |
+|---|---:|
+| JVM, BRouter 1.7.10 | 276 ms |
+| Dart port, compiled ahead of time, before | 570 ms |
+| Dart port, after | about 440 ms |
+
+The port is now about 1.6 times slower than a warmed-up JVM instead of 2.1 times.
 
 ## The same engine in the browser
 
