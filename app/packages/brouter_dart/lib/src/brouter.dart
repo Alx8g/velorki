@@ -246,6 +246,74 @@ class BRouter {
     int? maxRunningTimeMillis,
     int? memoryclass,
   }) async {
+    final run = await _run(
+      query,
+      maxRunningTimeMillis: maxRunningTimeMillis,
+      memoryclass: memoryclass,
+    );
+    if (run.engine.getErrorMessage() != null) {
+      throw RoutingException(run.engine.getErrorMessage()!);
+    }
+    if (run.engineMode == RoutingEngine.brouterEngineModeGetElev ||
+        run.engineMode == RoutingEngine.brouterEngineModeGetInfo) {
+      return run.engine.getFoundInfo() ?? '';
+    }
+    final track = run.engine.getFoundTrack();
+    if (kProfile) Prof.format.start();
+    final body = _formatTrack(run.rc, run.params, track);
+    if (kProfile) Prof.format.stop();
+    return body;
+  }
+
+  /// Alternatives 0 to [count] - 1 of [query] (whose own `alternativeidx`
+  /// is ignored) from one run of the engine, each the same bytes as
+  /// [routeQuery] with that `alternativeidx` returns. Upstream computes the
+  /// alternatives before the one asked for and drops them; asking for them
+  /// one by one computes the first [count] times, the second [count] - 1
+  /// times and so on.
+  ///
+  /// Shorter than [count] when the engine finds fewer: the alternatives up
+  /// to the first that fails. Throws [RoutingException] when even the first
+  /// one fails.
+  Future<List<String>> routeAlternatives(
+    String query, {
+    int count = 4,
+    int? maxRunningTimeMillis,
+    int? memoryclass,
+  }) async {
+    if (count < 1 || count > 4) {
+      throw ArgumentError.value(count, 'count', 'must be 1 to 4');
+    }
+    final bodies = <String>[];
+    final run = await _run(
+      query,
+      maxRunningTimeMillis: maxRunningTimeMillis,
+      memoryclass: memoryclass,
+      alternatives: count,
+      // Formatted the moment each is found: a later alternative goes on to
+      // change state an earlier track's output reads.
+      onAlternative: (i, track, rc, params) =>
+          bodies.add(_formatTrack(rc, params, track)),
+    );
+    if (bodies.isEmpty) {
+      throw RoutingException(run.engine.getErrorMessage() ?? 'no route found');
+    }
+    return bodies;
+  }
+
+  Future<_Run> _run(
+    String query, {
+    int? maxRunningTimeMillis,
+    int? memoryclass,
+    int? alternatives,
+    void Function(
+      int index,
+      OsmTrack track,
+      RoutingContext rc,
+      JavaHashMap<String, String> params,
+    )?
+    onAlternative,
+  }) async {
     final url = query.startsWith('/') ? query : '/brouter?$query';
     final routingParamCollector = RoutingParamCollector();
     final params = routingParamCollector.getUrlParams(url);
@@ -266,6 +334,9 @@ class BRouter {
     if (params.containsKey('engineMode')) {
       engineMode = javaParseInt(params.get('engineMode')!);
     }
+    if (alternatives != null) {
+      params.put('alternativeidx', '${alternatives - 1}');
+    }
     routingParamCollector.setParams(rc, wplist, params);
 
     final cr = RoutingEngine(null, null, segmentsDir, wplist, rc, engineMode);
@@ -274,6 +345,10 @@ class BRouter {
     cr.yieldInterval = yieldInterval;
     cr.progressListener = progressListener;
     cr.rawCache = rawCache;
+    if (onAlternative != null) {
+      cr.alternativeListener = (i, track) =>
+          onAlternative(i, track, rc, params);
+    }
     currentEngine = cr;
     try {
       await cr.doRun(maxRunningTimeMillis ?? this.maxRunningTimeMillis);
@@ -282,18 +357,7 @@ class BRouter {
       if (!retainRawCache) rawCache.clear();
     }
 
-    if (cr.getErrorMessage() != null) {
-      throw RoutingException(cr.getErrorMessage()!);
-    }
-    if (engineMode == RoutingEngine.brouterEngineModeGetElev ||
-        engineMode == RoutingEngine.brouterEngineModeGetInfo) {
-      return cr.getFoundInfo() ?? '';
-    }
-    final track = cr.getFoundTrack();
-    if (kProfile) Prof.format.start();
-    final body = _formatTrack(rc, params, track);
-    if (kProfile) Prof.format.stop();
-    return body;
+    return _Run(cr, rc, params, engineMode);
   }
 
   /// `ServerHandler.formatTrack`.
@@ -332,4 +396,14 @@ class BRouter {
 
   static String? _trackName(String? s) =>
       s?.replaceAll(RegExp(r'[^a-zA-Z0-9 \._\-]+'), '');
+}
+
+/// One run of the engine and what its output is formatted with.
+class _Run {
+  _Run(this.engine, this.rc, this.params, this.engineMode);
+
+  final RoutingEngine engine;
+  final RoutingContext rc;
+  final JavaHashMap<String, String> params;
+  final int engineMode;
 }

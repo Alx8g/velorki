@@ -42,18 +42,20 @@ void main() {
 
   group('search', () {
     test('fires the round trip engine off in every direction', () async {
-      final backend = FakeLoopBackend();
+      // Every loop three times too long: none of them ends the search early.
+      final backend = FakeLoopBackend(lengthFor: (_) => 120000);
       final container = _container(backend);
 
       await container
           .read(smartLoopControllerProvider.notifier)
           .search(_request);
 
-      expect(backend.queries, hasLength(smartLoopDirections));
+      final firstRound = backend.queries.take(smartLoopDirections).toList();
+      expect(firstRound, hasLength(smartLoopDirections));
       expect(backend.queries.every((q) => q.roundTrip), isTrue);
       expect(backend.queries.every((q) => !q.allowSameWayBack), isTrue);
       expect(
-        backend.queries.map((q) => q.roundTripDirectionDeg).toSet(),
+        firstRound.map((q) => q.roundTripDirectionDeg).toSet(),
         hasLength(smartLoopDirections),
       );
       expect(backend.maxInFlight, lessThanOrEqualTo(smartLoopConcurrency));
@@ -84,7 +86,7 @@ void main() {
       expect(backend.queries.every((q) => q.allowSameWayBack), isTrue);
     });
 
-    test('keeps everything that routed, best first', () async {
+    test('keeps what routed, best first, and stops at enough', () async {
       final backend = FakeLoopBackend(
         // Each direction gets its own length, so the scorer has an opinion.
         lengthFor: (q) => 40000 + (q.roundTripDirectionDeg ?? 0) * 10,
@@ -98,7 +100,10 @@ void main() {
       final state = container.read(smartLoopControllerProvider);
       expect(state.running, isFalse);
       expect(state.progress, 1);
-      expect(state.candidates, hasLength(smartLoopDirections));
+      // Three end the search; the ones already routed by then are kept.
+      expect(state.candidates.length, greaterThanOrEqualTo(smartLoopEnough));
+      expect(backend.queries.length, lessThan(smartLoopDirections));
+      expect(state.candidates, hasLength(backend.queries.length));
       expect(state.index, 0);
       for (var i = 1; i < state.candidates.length; i++) {
         expect(
@@ -196,13 +201,15 @@ void main() {
           .map((q) => q.roundTripDirectionDeg)
           .toSet();
 
-      for (var i = 0; i < smartLoopDirections; i++) {
+      final asked = backend.queries.length;
+      final shown = container.read(smartLoopControllerProvider).candidates;
+      for (var i = 0; i < shown.length; i++) {
         await controller.another();
       }
 
-      expect(backend.queries, hasLength(smartLoopDirections * 2));
+      expect(backend.queries.length, greaterThan(asked));
       final secondRound = backend.queries
-          .skip(smartLoopDirections)
+          .skip(asked)
           .map((q) => q.roundTripDirectionDeg)
           .toSet();
       expect(secondRound.intersection(firstRound), isEmpty);

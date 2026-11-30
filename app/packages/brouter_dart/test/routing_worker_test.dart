@@ -48,6 +48,25 @@ void main() {
     expect(utf8.encode(body), pair.responseFile.readAsBytesSync());
   }, skip: skip);
 
+  test('alternatives from one run, the same as one request each', () async {
+    final query = pair.query.replaceFirst(
+      RegExp(r'alternativeidx=\d'),
+      'alternativeidx=0',
+    );
+    final bodies = await worker.routeAlternatives(query, count: 3);
+    expect(bodies, hasLength(3));
+    expect(utf8.encode(bodies[0]), pair.responseFile.readAsBytesSync());
+    for (var i = 1; i < 3; i++) {
+      expect(
+        bodies[i],
+        await worker.routeQuery(
+          query.replaceFirst('alternativeidx=0', 'alternativeidx=$i'),
+        ),
+      );
+      expect(bodies[i], isNot(bodies[0]));
+    }
+  }, skip: skip);
+
   test('RoutingRequest.route parses the result', () async {
     final result = await worker.route(
       RoutingRequest(

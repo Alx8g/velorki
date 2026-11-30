@@ -23,10 +23,19 @@ final Logger _log = Logger('SmartLoop');
 /// on-device engine will want one.
 const int smartLoopConcurrency = 3;
 
-/// Candidates run one at a time while routing happens on the device: the
-/// engine is one isolate with one segment cache, so three parallel searches
-/// would only fight over it.
-const int smartLoopOnDeviceConcurrency = 1;
+/// How many loops at the distance asked for end a search.
+///
+/// The rider sees the best and walks down the rest with "Another"; past
+/// them a new search starts, rotated. The directions a search has not
+/// tried by then are mostly the slow ones: measured from four starts
+/// (Manhattan, Hoboken, Funchal, Reykjavík) at 10 to 200 km, stopping at
+/// three cut the New York searches by a third, and up to nine times where
+/// good loops are plentiful, without changing where they are rare.
+const int smartLoopEnough = 3;
+
+/// Candidates on the device run as many at a time as the on-device router
+/// has isolates ([LocalRoutingBackend.workers]): more would only queue.
+int smartLoopOnDeviceConcurrency(LocalRoutingBackend local) => local.workers;
 
 /// Deadline for one whole loop search: a safety net against a runaway search,
 /// never the limit an ordinary one runs into.
@@ -34,8 +43,9 @@ const int smartLoopOnDeviceConcurrency = 1;
 /// The search is bounded anyway — eight directions plus the planner's few
 /// retries, with the rider able to stop it while the bar fills. Measured on
 /// the on-device engine from Midtown Manhattan (`test/perf/loop_search_perf_test.dart`,
-/// an M-series Mac): 24 km takes 54 s, 80 km 97 s, the slider's 200 km
-/// 187 s. A six-year-old Android phone is up to eight times slower, so 200 km
+/// an M-series Mac, one routing isolate): 24 km takes 62 s, 80 km 106 s,
+/// the slider's 200 km 187 s; with two isolates 24 km takes 39 s and 80 km
+/// 63 s. A six-year-old Android phone is up to eight times slower, so 200 km
 /// takes it about 25 minutes; the net sits above that. 25 seconds, which it
 /// used to be, ran out before a Pixel 3 XL had routed its first loop of 24 km.
 const Duration smartLoopTimeout = Duration(minutes: 30);
@@ -143,9 +153,10 @@ class SmartLoopController extends _$SmartLoopController {
       backend: _CountingBackend(backend, run),
       strategies: <CandidateStrategy>[_ReplayStrategy(strategy.name, queries)],
       concurrency: backend is CompositeRoutingBackend && backend.local != null
-          ? smartLoopOnDeviceConcurrency
+          ? smartLoopOnDeviceConcurrency(backend.local!)
           : smartLoopConcurrency,
       timeout: smartLoopTimeout,
+      enough: smartLoopEnough,
       maxCandidates: queries.length,
       topN: queries.length,
     );

@@ -388,6 +388,66 @@ void main() {
     });
   });
 
+  group('enough', () {
+    test('stops after that many loops and cancels what is running', () async {
+      final backend = _TokenRecorder(
+        FakeRoutingBackend(delay: const Duration(milliseconds: 5)),
+      );
+      final planner = LoopPlanner(
+        backend: backend,
+        strategies: const [RoundtripStrategy()],
+        concurrency: 2,
+        maxCandidates: 8,
+        topN: 8,
+        enough: 3,
+      );
+      final found = await planner.planStream(request).toList();
+      expect(found, hasLength(3));
+      // the two in flight when the third arrived, at most
+      expect(backend.tokens.length, inInclusiveRange(3, 4));
+      expect(backend.tokens.last.reason, LoopPlanner.enoughReason);
+    });
+
+    test('without it every direction is routed', () async {
+      final backend = FakeRoutingBackend();
+      final planner = LoopPlanner(
+        backend: backend,
+        strategies: const [RoundtripStrategy()],
+        concurrency: 2,
+        maxCandidates: 8,
+        topN: 8,
+      );
+      expect(await planner.planStream(request).toList(), hasLength(8));
+      expect(backend.seen, hasLength(8));
+    });
+
+    test('loops at the wrong distance do not count towards it', () async {
+      // Every second direction comes back three times too long: held back
+      // and retried, never one of the "enough".
+      final backend = FakeRoutingBackend(
+        lengthFor: (q) =>
+            (q.roundTripDirectionDeg! ~/ 45).isOdd &&
+                q.roundTripDirectionDeg! % 45 == 0
+            ? request.targetM * 3
+            : request.targetM,
+      );
+      final planner = LoopPlanner(
+        backend: backend,
+        strategies: const [RoundtripStrategy()],
+        concurrency: 1,
+        maxCandidates: 8,
+        topN: 8,
+        enough: 4,
+      );
+      final found = await planner.planStream(request).toList();
+      expect(found, hasLength(4));
+      expect(found.where((c) => c.farFromTarget), isEmpty);
+      // directions 0, 45 (too long), 90, 135 (too long), 180, 225 (too
+      // long), 270: the fourth good one ends it
+      expect(backend.seen, hasLength(7));
+    });
+  });
+
   group('timeout', () {
     test('a slow backend is cancelled and the run still finishes', () async {
       final backend = FakeRoutingBackend(delay: const Duration(seconds: 5));

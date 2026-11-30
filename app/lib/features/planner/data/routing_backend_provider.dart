@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:velorki_brouter/velorki_brouter.dart';
@@ -54,6 +57,7 @@ RoutingBackend? routingBackend(Ref ref) {
     final backend = LocalRoutingBackend(
       segmentsDir: onDevice.segmentsDir,
       profilesDir: onDevice.profilesDir,
+      workers: onDeviceRoutingWorkers(),
     );
     ref.onDispose(() => unawaited(backend.dispose()));
     local = backend;
@@ -113,6 +117,18 @@ enum RoutingAvailability {
   noData,
 }
 
+/// How many routes the on-device router runs at the same time.
+///
+/// Two where the phone has four cores or more: the loop search's candidates
+/// and the legs of a plan then route side by side, each in an isolate with
+/// its own node graph (up to the 64 MB memory class each, spawned only when
+/// two requests overlap). One in the browser, where the router runs on the
+/// page's own thread, and on a phone with fewer cores.
+int onDeviceRoutingWorkers({bool web = kIsWeb, int? processors}) {
+  if (web) return 1;
+  return (processors ?? Platform.numberOfProcessors) >= 4 ? 2 : 1;
+}
+
 /// [RoutingAvailability] now.
 @Riverpod(keepAlive: true)
 RoutingAvailability routingAvailability(Ref ref) {
@@ -128,8 +144,8 @@ RoutingAvailability routingAvailability(Ref ref) {
 
 /// Whether routes may be computed on the device right now.
 ///
-/// The loop sheet says so, because on-device candidates run one after another
-/// rather than three at a time.
+/// On the device the loop search's candidates run as many at a time as the
+/// router has isolates ([onDeviceRoutingWorkers]), not three.
 @Riverpod(keepAlive: true)
 bool onDeviceRoutingActive(Ref ref) {
   final backend = ref.watch(routingBackendProvider);

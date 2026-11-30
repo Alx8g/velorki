@@ -479,6 +479,95 @@ void main() {
       ]);
     });
 
+    testWidgets(
+      'on the device each leg\'s alternatives come in one request, joined '
+      'as far as every leg has them',
+      (tester) async {
+        const c = LatLng(48.4, 11.4);
+        final backend = FakeAlternativesBackend()..found[_b] = 3;
+        final container = _container(backend);
+        final planner = container.read(plannerControllerProvider.notifier)
+          ..addWaypoint(_a)
+          ..addWaypoint(_b)
+          ..addWaypoint(c);
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+        backend.queries.clear();
+
+        expect(await planner.loadAlternatives(), isTrue);
+
+        // One request per leg, none one by one.
+        expect(backend.queries, isEmpty);
+        expect(backend.alternativeQueries.map((q) => q.points), [
+          [_a, _b],
+          [_b, c],
+        ]);
+        // The second leg has three, so there are three, each made of both
+        // legs' alternative of that number.
+        final state = container.read(plannerControllerProvider);
+        expect(state.alternatives, hasLength(3));
+        for (var i = 0; i < 3; i++) {
+          expect(
+            state.alternatives[i].lengthM,
+            FakeAlternativesBackend.routeFor(_a, _b, i).lengthM +
+                FakeAlternativesBackend.routeFor(_b, c, i).lengthM,
+            reason: 'alternative $i',
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'on the device a way home that fails for a later way out ends the list '
+      'there',
+      (tester) async {
+        final backend = _WayHomeFailsAfter(2);
+        final container = _container(backend);
+        final planner = container.read(plannerControllerProvider.notifier)
+          ..addWaypoint(_a)
+          ..addWaypoint(_b)
+          ..closeLoop(differentWayBack: true);
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+        backend.wayHomes = 0;
+
+        expect(await planner.loadAlternatives(), isTrue);
+        final state = container.read(plannerControllerProvider);
+        expect(state.alternatives, hasLength(2));
+        expect(state.error, isNull);
+        expect(backend.alternativeQueries, hasLength(1));
+      },
+    );
+
+    testWidgets('on the device a leg without any route fails them all', (
+      tester,
+    ) async {
+      final backend = FakeAlternativesBackend();
+      final container = _container(backend);
+      final planner = container.read(plannerControllerProvider.notifier)
+        ..addWaypoint(_a)
+        ..addWaypoint(_b);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      backend.error = const RoutingException(
+        kind: RoutingErrorKind.noRoute,
+        message: 'no route',
+      );
+
+      expect(await planner.loadAlternatives(), isFalse);
+      final state = container.read(plannerControllerProvider);
+      expect(state.loadingAlternatives, isFalse);
+      expect(
+        state.error,
+        isA<RoutingException>().having(
+          (e) => e.kind,
+          'kind',
+          RoutingErrorKind.noRoute,
+        ),
+      );
+      expect(state.alternatives, isEmpty);
+    });
+
     testWidgets('switching to a fetched one does not route again', (
       tester,
     ) async {
@@ -652,12 +741,19 @@ void main() {
       await planner.loadAlternatives();
 
       // Four alternatives, two legs each: the way out takes the variant the
-      // planner asked for, the way home keeps its own.
+      // planner asked for, the way home keeps its own and is routed once per
+      // way out.
       expect(backend.queries, hasLength(8));
-      for (var i = 0; i < 8; i += 2) {
-        expect(backend.queries[i].alternativeIdx, i ~/ 2);
-        expect(backend.queries[i + 1].alternativeIdx, 0);
-      }
+      final out = [
+        for (final q in backend.queries)
+          if (q.points.first == _a) q.alternativeIdx,
+      ];
+      final home = [
+        for (final q in backend.queries)
+          if (q.points.first == _b) q.alternativeIdx,
+      ];
+      expect(out, [0, 1, 2, 3]);
+      expect(home, [0, 0, 0, 0]);
       expect(
         container.read(plannerControllerProvider).alternatives,
         hasLength(4),
@@ -1826,6 +1922,26 @@ class _PickyBackend extends FakeRoutingBackend {
       throw const RoutingException(
         kind: RoutingErrorKind.noRoute,
         message: 'no track found',
+      );
+    }
+    return super.route(q, cancel: cancel);
+  }
+}
+
+/// Serves the way out in one request and fails every way home after the
+/// first [ok].
+class _WayHomeFailsAfter extends FakeAlternativesBackend {
+  _WayHomeFailsAfter(this.ok);
+
+  final int ok;
+  int wayHomes = 0;
+
+  @override
+  Future<RouteResult> route(RouteQuery q, {CancelToken? cancel}) async {
+    if (q.points.first == _b && ++wayHomes > ok) {
+      throw const RoutingException(
+        kind: RoutingErrorKind.noRoute,
+        message: 'no way home',
       );
     }
     return super.route(q, cancel: cancel);

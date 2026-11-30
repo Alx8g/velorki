@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart' show EdgeInsets, Offset;
@@ -369,6 +370,43 @@ class FakeRoutingBackend implements RoutingBackend {
       return alternative;
     }
     return result;
+  }
+}
+
+/// A [FakeRoutingBackend] that also serves all alternatives of a leg in one
+/// request, as the on-device router does.
+class FakeAlternativesBackend extends FakeRoutingBackend
+    implements AlternativesRoutingBackend {
+  /// How many alternatives a leg starting at a position has; four where not
+  /// set.
+  final Map<LatLng, int> found = <LatLng, int>{};
+
+  /// Every alternatives request that arrived, in order.
+  final List<RouteQuery> alternativeQueries = <RouteQuery>[];
+
+  /// The route the fake gives alternative [index] of the leg [from] -> [to]:
+  /// its own length, so a test can tell which leg and alternative it is.
+  static RouteResult routeFor(LatLng from, LatLng to, int index) =>
+      syntheticRoute(
+        lengthM: 1000.0 * (index + 1) + from.lat,
+        startLat: from.lat,
+        startLon: from.lon,
+      );
+
+  @override
+  Future<List<RouteResult>> routeAlternatives(
+    RouteQuery q, {
+    int count = 4,
+    CancelToken? cancel,
+  }) async {
+    alternativeQueries.add(q);
+    if (cancel != null && cancel.isCancelled) throw cancel.toException();
+    final failure = error;
+    if (failure != null) throw failure;
+    final n = math.min(count, found[q.points.first] ?? 4);
+    return [
+      for (var i = 0; i < n; i++) routeFor(q.points.first, q.points.last, i),
+    ];
   }
 }
 

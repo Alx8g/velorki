@@ -74,7 +74,7 @@ class RoutingWorker {
 
   int _nextId = 1;
   Future<void> _queue = Future<void>.value();
-  final Map<int, Completer<String>> _pending = <int, Completer<String>>{};
+  final Map<int, Completer<Object?>> _pending = <int, Completer<Object?>>{};
   final Map<int, void Function(RoutingProgress)?> _progress =
       <int, void Function(RoutingProgress)?>{};
   int? _current;
@@ -138,10 +138,33 @@ class RoutingWorker {
     String query, {
     void Function(RoutingProgress progress)? onProgress,
     int? memoryclass,
-  }) {
+  }) async => await _request(<String, Object?>{
+    'cmd': 'route',
+    'query': query,
+    'memoryclass': memoryclass,
+  }, onProgress) as String;
+
+  /// `BRouter.routeAlternatives` in the worker: alternatives 0 to [count] - 1
+  /// of [query] from one run of the engine.
+  Future<List<String>> routeAlternatives(
+    String query, {
+    int count = 4,
+    void Function(RoutingProgress progress)? onProgress,
+    int? memoryclass,
+  }) async => (await _request(<String, Object?>{
+    'cmd': 'alternatives',
+    'query': query,
+    'count': count,
+    'memoryclass': memoryclass,
+  }, onProgress) as List).cast<String>();
+
+  Future<Object?> _request(
+    Map<String, Object?> message,
+    void Function(RoutingProgress progress)? onProgress,
+  ) {
     if (_disposed) throw StateError('RoutingWorker is disposed');
     final id = _nextId++;
-    final completer = Completer<String>();
+    final completer = Completer<Object?>();
     _pending[id] = completer;
     _progress[id] = onProgress;
     final previous = _queue;
@@ -151,12 +174,7 @@ class RoutingWorker {
         return;
       }
       _current = id;
-      _channel.send(<String, Object?>{
-        'cmd': 'route',
-        'id': id,
-        'query': query,
-        'memoryclass': memoryclass,
-      });
+      _channel.send(<String, Object?>{...message, 'id': id});
       try {
         await completer.future;
       } catch (_) {
@@ -204,7 +222,7 @@ class RoutingWorker {
       case 'result':
         _progress.remove(id);
         final c = _pending.remove(id);
-        if (c != null && !c.isCompleted) c.complete(m['body'] as String);
+        if (c != null && !c.isCompleted) c.complete(m['body']);
         break;
       case 'cancelled':
         _fail(id, RoutingCancelledException());
@@ -253,11 +271,22 @@ void _workerMain(
 
   // A plain listener, not `await for`: that would pause the port while a
   // route is in progress and a `cancel` could never reach the engine.
-  Future<void> route(int id, String query, int? memoryclass) async {
+  Future<void> route(
+    int id,
+    String query,
+    int? memoryclass, {
+    int? alternatives,
+  }) async {
     currentId = id;
     cancelled = false;
     try {
-      final body = await router.routeQuery(query, memoryclass: memoryclass);
+      final Object body = alternatives == null
+          ? await router.routeQuery(query, memoryclass: memoryclass)
+          : await router.routeAlternatives(
+              query,
+              count: alternatives,
+              memoryclass: memoryclass,
+            );
       if (cancelled) {
         send(<String, Object?>{'type': 'cancelled', 'id': id});
       } else {
@@ -286,6 +315,16 @@ void _workerMain(
       case 'route':
         unawaited(
           route(m['id'] as int, m['query'] as String, m['memoryclass'] as int?),
+        );
+        break;
+      case 'alternatives':
+        unawaited(
+          route(
+            m['id'] as int,
+            m['query'] as String,
+            m['memoryclass'] as int?,
+            alternatives: m['count'] as int,
+          ),
         );
         break;
       case 'cancel':

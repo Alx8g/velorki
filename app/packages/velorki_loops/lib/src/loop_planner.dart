@@ -76,6 +76,7 @@ class LoopPlanner {
     this.topN = 3,
     this.filter = const LoopFilter(),
     this.maxRetries = 3,
+    this.enough,
   }) : strategies =
            strategies ??
            <CandidateStrategy>[
@@ -125,6 +126,18 @@ class LoopPlanner {
   /// find land, and a strategy that already has a loop to show does not need
   /// to spend the deadline on more.
   final int maxRetries;
+
+  /// How many loops at the distance asked for end the search: the requests
+  /// still running are cancelled with [enoughReason] and nothing more is
+  /// tried. `null` tries everything. A direction that is going to come back
+  /// as no loop is often the slowest to route (a circle point in water that
+  /// snaps to the far shore sends the route round by a bridge), so the last
+  /// routings of a search are usually the costly, useless ones.
+  final int? enough;
+
+  /// The [CancelToken.reason] the planner cancels its requests with once
+  /// [enough] loops are found.
+  static const String enoughReason = 'enough loops found';
 
   /// Routes and scores candidates and returns the best [topN], best first.
   ///
@@ -262,6 +275,10 @@ class LoopPlanner {
           accepted[entry.strategy] = (accepted[entry.strategy] ?? 0) + 1;
           shown++;
           out.add(candidate);
+          final enough = this.enough;
+          if (enough != null && shown >= enough && !cancel.isCancelled) {
+            cancel.cancel(enoughReason);
+          }
         } on RoutingException catch (e) {
           // A candidate that does not route is simply not a candidate — but a
           // direction with no road in it is worth one more try, rotated.

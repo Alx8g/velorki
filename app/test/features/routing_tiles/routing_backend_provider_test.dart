@@ -9,6 +9,7 @@ import 'package:velorki/app/app_config.dart';
 import 'package:velorki/app/platform_features.dart';
 import 'package:velorki/core/db/database.dart';
 import 'package:velorki/features/planner/data/routing_backend_provider.dart';
+import 'package:velorki/features/smart_loop/application/smart_loop_controller.dart';
 import 'package:velorki/features/routing_tiles/data/brouter_assets.dart';
 import 'package:velorki/features/routing_tiles/data/brouter_storage.dart';
 import 'package:velorki/features/routing_tiles/data/on_device_routing.dart';
@@ -112,6 +113,21 @@ void main() {
     final decision = composite.decide(_inTile);
     expect(decision.source, isNot(RoutingSource.remote));
     expect(decision.missingTiles, <TileName>[_tile]);
+  });
+
+  test('the device routes two at a time where it has the cores', () {
+    expect(onDeviceRoutingWorkers(web: false, processors: 8), 2);
+    expect(onDeviceRoutingWorkers(web: false, processors: 4), 2);
+    expect(onDeviceRoutingWorkers(web: false, processors: 2), 1);
+    expect(onDeviceRoutingWorkers(web: true, processors: 8), 1);
+    final local = LocalRoutingBackend(
+      segmentsDir: '/none',
+      profilesDir: '/none',
+      workers: onDeviceRoutingWorkers(web: false, processors: 8),
+    );
+    addTearDown(local.dispose);
+    expect(smartLoopOnDeviceConcurrency(local), 2);
+    expect(local.spawnedWorkers, 0, reason: 'nothing spawned before a route');
   });
 
   test('a downloaded tile moves the route onto the device', () async {

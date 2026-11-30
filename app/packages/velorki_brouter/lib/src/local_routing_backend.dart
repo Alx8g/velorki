@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:velorki_io/io.dart';
 
@@ -34,7 +35,7 @@ import 'tiles.dart';
 /// empty land, so routing with partial coverage silently returns a detour or
 /// nothing at all. [CompositeRoutingBackend] is what decides whether the tiles
 /// for a query are on disk; use it rather than this class directly.
-class LocalRoutingBackend implements RoutingBackend {
+class LocalRoutingBackend implements AlternativesRoutingBackend {
   /// Creates an on-device backend.
   ///
   /// [segmentsDir] holds the `.rd5` tiles, [profilesDir] the `.brf` profiles
@@ -43,6 +44,12 @@ class LocalRoutingBackend implements RoutingBackend {
   /// 128 MB is what the plan gives devices with 6 GB or more. Pass a [worker]
   /// to share one isolate between backends — one you pass in is yours to
   /// [RoutingWorker.dispose], one spawned here is disposed by [dispose].
+  ///
+  /// [workers] is how many routes run at the same time, each in an isolate
+  /// of its own with its own node graph (up to [maxMemMb] each): requests
+  /// beyond that wait their turn. The isolates are spawned as requests
+  /// overlap, so a backend that only ever routes one at a time has one.
+  /// A passed-in [worker] is the only one.
   LocalRoutingBackend({
     required this.segmentsDir,
     required this.profilesDir,
@@ -50,8 +57,14 @@ class LocalRoutingBackend implements RoutingBackend {
     RoutingWorker? worker,
     this.roundTripPoints,
     this.yieldInterval = 2000,
-  }) : _worker = worker,
-       _ownsWorker = worker == null;
+    int workers = 1,
+  }) : _slots = List<_Slot>.generate(
+         worker == null ? math.max(1, workers) : 1,
+         (_) => _Slot(),
+       ),
+       _ownsWorker = worker == null {
+    _slots.first.worker = worker;
+  }
 
   /// Directory holding the `.rd5` segment tiles.
   final String segmentsDir;
@@ -70,17 +83,47 @@ class LocalRoutingBackend implements RoutingBackend {
   /// [CancelToken] can take effect. See [RoutingWorker.yieldInterval].
   final int yieldInterval;
 
-  RoutingWorker? _worker;
+  final List<_Slot> _slots;
   final bool _ownsWorker;
-  Future<RoutingWorker>? _spawning;
-  Future<void> _turn = Future<void>.value();
   bool _disposed = false;
 
-  /// The worker isolate, once one has been spawned.
-  RoutingWorker? get worker => _worker;
+  /// How many routes run at the same time.
+  int get workers => _slots.length;
+
+  /// The first worker isolate, once one has been spawned.
+  RoutingWorker? get worker => _slots.first.worker;
+
+  /// How many worker isolates are running now.
+  int get spawnedWorkers => _slots.where((s) => s.worker != null).length;
 
   @override
-  Future<RouteResult> route(RouteQuery q, {CancelToken? cancel}) async {
+  Future<RouteResult> route(RouteQuery q, {CancelToken? cancel}) async =>
+      (await _serve(
+        q,
+        cancel,
+        (worker, query) async => <String>[await worker.routeQuery(query)],
+      )).single;
+
+  /// All alternatives from one run of the engine
+  /// (`RoutingWorker.routeAlternatives`): the first four for the time the
+  /// fourth alone takes, where one request each computes the first four
+  /// times.
+  @override
+  Future<List<RouteResult>> routeAlternatives(
+    RouteQuery q, {
+    int count = 4,
+    CancelToken? cancel,
+  }) => _serve(
+    q,
+    cancel,
+    (worker, query) => worker.routeAlternatives(query, count: count),
+  );
+
+  Future<List<RouteResult>> _serve(
+    RouteQuery q,
+    CancelToken? cancel,
+    Future<List<String>> Function(RoutingWorker worker, String query) run,
+  ) async {
     if (_disposed) {
       throw const RoutingException(
         kind: RoutingErrorKind.invalid,
@@ -90,29 +133,39 @@ class LocalRoutingBackend implements RoutingBackend {
     if (cancel != null && cancel.isCancelled) throw cancel.toException();
 
     final query = buildQueryString(q, roundTripPoints: roundTripPoints);
-    final worker = await _ensureWorker();
 
-    // One request at a time. The isolate serialises anyway, but
+    // The slot with the fewest requests, the first of those on a tie, so a
+    // second isolate is only spawned when two requests overlap.
+    var slot = _slots.first;
+    for (final s in _slots) {
+      if (s.load < slot.load) slot = s;
+    }
+    slot.load++;
+
+    // One request at a time per isolate. The isolate serialises anyway, but
     // [RoutingWorker.cancel] always hits the request it is *running*, so
     // without this a planner cancelling one candidate could kill another.
-    final previous = _turn;
+    final previous = slot.turn;
     final gate = Completer<void>();
-    _turn = gate.future;
-    await previous;
-
+    slot.turn = gate.future;
     try {
+      await previous;
       if (cancel != null && cancel.isCancelled) throw cancel.toException();
-      return await _routeNow(worker, query, q.timeout, cancel);
+      final worker = await _ensureWorker(slot);
+      if (cancel != null && cancel.isCancelled) throw cancel.toException();
+      return await _routeNow(worker, query, q.timeout, cancel, run);
     } finally {
+      slot.load--;
       gate.complete();
     }
   }
 
-  Future<RouteResult> _routeNow(
+  Future<List<RouteResult>> _routeNow(
     RoutingWorker worker,
     String query,
     Duration? timeout,
     CancelToken? cancel,
+    Future<List<String>> Function(RoutingWorker worker, String query) run,
   ) async {
     // Cancelling the token cancels the request in the isolate; the engine
     // notices at its next yield and the pending future fails.
@@ -131,9 +184,9 @@ class LocalRoutingBackend implements RoutingBackend {
       });
     }
 
-    String body;
+    List<String> bodies;
     try {
-      body = await worker.routeQuery(query);
+      bodies = await run(worker, query);
     } on RoutingCancelledException {
       if (cancel != null && cancel.isCancelled) throw cancel.toException();
       if (timedOut) {
@@ -171,7 +224,9 @@ class LocalRoutingBackend implements RoutingBackend {
     }
 
     if (cancel != null && cancel.isCancelled) throw cancel.toException();
-    return BRouterHttpBackend.parseResponse(200, body);
+    return <RouteResult>[
+      for (final body in bodies) BRouterHttpBackend.parseResponse(200, body),
+    ];
   }
 
   /// The tiles present in [segmentsDir], as `E10_N45` names.
@@ -196,19 +251,19 @@ class LocalRoutingBackend implements RoutingBackend {
     return out;
   }
 
-  /// Spawns the worker isolate on first use and reuses it afterwards.
-  Future<RoutingWorker> _ensureWorker() {
-    final existing = _worker;
+  /// Spawns the slot's worker isolate on first use and reuses it afterwards.
+  Future<RoutingWorker> _ensureWorker(_Slot slot) {
+    final existing = slot.worker;
     if (existing != null) return Future<RoutingWorker>.value(existing);
-    return _spawning ??=
+    return slot.spawning ??=
         RoutingWorker.spawn(
           segmentsDir: Directory(segmentsDir),
           profilesDir: Directory(profilesDir),
           memoryclass: maxMemMb,
           yieldInterval: yieldInterval,
         ).then((w) {
-          _worker = w;
-          _spawning = null;
+          slot.worker = w;
+          slot.spawning = null;
           if (_disposed) unawaited(w.dispose());
           return w;
         });
@@ -219,21 +274,33 @@ class LocalRoutingBackend implements RoutingBackend {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    final pending = _spawning;
-    if (pending != null) {
-      try {
-        await pending;
-      } catch (_) {
-        // a worker that never came up needs no disposing
+    for (final slot in _slots) {
+      final pending = slot.spawning;
+      if (pending != null) {
+        try {
+          await pending;
+        } catch (_) {
+          // a worker that never came up needs no disposing
+        }
       }
+      final worker = slot.worker;
+      slot.worker = null;
+      if (worker != null && _ownsWorker) await worker.dispose();
     }
-    final worker = _worker;
-    _worker = null;
-    if (worker != null && _ownsWorker) await worker.dispose();
   }
 
   @override
   String toString() =>
       'LocalRoutingBackend($segmentsDir, ${maxMemMb}MB, '
-      '${_worker == null ? 'idle' : 'running'})';
+      '$spawnedWorkers of $workers workers running)';
+}
+
+/// One worker isolate of a [LocalRoutingBackend] and the requests for it.
+class _Slot {
+  RoutingWorker? worker;
+  Future<RoutingWorker>? spawning;
+  Future<void> turn = Future<void>.value();
+
+  /// Requests waiting for or running in this isolate.
+  int load = 0;
 }

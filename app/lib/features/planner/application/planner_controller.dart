@@ -1071,10 +1071,11 @@ class PlannerController extends _$PlannerController {
     _scheduleRoute();
   }
 
-  /// Fetches alternatives 0..3 from the routing server.
+  /// Fetches alternatives 0..3 from the router.
   ///
-  /// They are never fetched by default: four routes are four requests (per
-  /// leg). Each is a whole route the router drew, so a plan with a file's own
+  /// They are never fetched by default. On the device all four come from one
+  /// run of the engine per leg, for the time the fourth alone takes; from a
+  /// server they are four requests per leg. Each is a whole route the router drew, so a plan with a file's own
   /// line in it loses that line to them; that is one undo step, and Undo
   /// brings the line back. Returns `false` when the server produced none.
   Future<bool> loadAlternatives() async {
@@ -1092,25 +1093,18 @@ class PlannerController extends _$PlannerController {
 
     final results = <RouteResult>[];
     RoutingException? failure;
-    final waypoints = state.waypoints;
-    final unknown = List<RouteLeg?>.filled(state.planLegs.length, null);
-    for (var i = 0; i <= RoutingOptions.maxAlternativeIdx; i++) {
-      try {
-        final legs = await _routeLegs(
-          backend,
-          waypoints: waypoints,
-          legs: unknown,
-          token: token,
-          alternativeIdx: i,
-        );
+    try {
+      for (final legs in await _routeAlternativeLegs(
+        backend,
+        waypoints: state.waypoints,
+        legCount: state.planLegs.length,
+        token: token,
+      )) {
         results.add(PlannedRoute.join(legs));
-      } on RoutingException catch (e) {
-        if (e.kind == RoutingErrorKind.cancelled) return false;
-        failure ??= e;
-        // A missing alternative is normal: BRouter serves fewer than four for
-        // many routes. Keep the ones that worked.
-        break;
       }
+    } on RoutingException catch (e) {
+      if (e.kind == RoutingErrorKind.cancelled) return false;
+      failure = e;
     }
     if (_disposed || token.isCancelled) return false;
     _pending = null;
@@ -1614,6 +1608,85 @@ class PlannerController extends _$PlannerController {
       );
     }
     return out.cast<RouteLeg>();
+  }
+
+  /// The legs of alternatives 0..[RoutingOptions.maxAlternativeIdx]: every
+  /// leg's alternatives in one go ([routeAlternatives]), alternative `a`
+  /// made of each leg's `a`, as many as every leg has. The way home of a
+  /// loop that rides back another way is routed per alternative, off the
+  /// roads of that alternative's way out, as [_routeLegs] does.
+  ///
+  /// Throws when a leg has no route at all, as [_routeLegs] does.
+  Future<List<List<RouteLeg>>> _routeAlternativeLegs(
+    RoutingBackend backend, {
+    required List<Waypoint> waypoints,
+    required int legCount,
+    required CancelToken token,
+  }) async {
+    final wayBack = state.ridesBackAnotherWay;
+    final returnVariant = state.options.returnVariant;
+    final profile = state.options.profile.engineName;
+    final nogos = state.nogos;
+    final last = legCount - 1;
+    RouteQuery query(int i, int alternative) => RouteQuery(
+      points: [waypoints[i].pos, waypoints[i + 1].pos],
+      profile: profile,
+      alternativeIdx: alternative,
+      nogos: nogos,
+    );
+
+    final routed = wayBack ? last : legCount;
+    final perLeg = List<List<RouteResult>>.filled(routed, const []);
+    final failures = <RoutingException>[];
+    for (var from = 0; from < routed; from += _legsAtOnce) {
+      await Future.wait([
+        for (var i = from; i < math.min(from + _legsAtOnce, routed); i++)
+          routeAlternatives(
+            backend,
+            query(i, 0),
+            count: RoutingOptions.maxAlternativeIdx + 1,
+            cancel: token,
+          ).then<void>(
+            (results) => perLeg[i] = results,
+            onError: (Object e, StackTrace st) {
+              if (e is! RoutingException) Error.throwWithStackTrace(e, st);
+              failures.add(e);
+            },
+          ),
+      ]);
+      if (token.isCancelled) throw token.toException();
+      if (failures.isNotEmpty) throw _oneFailure(failures);
+    }
+
+    final count = perLeg.isEmpty
+        ? RoutingOptions.maxAlternativeIdx + 1
+        : perLeg.map((r) => r.length).reduce(math.min);
+    final out = <List<RouteLeg>>[];
+    for (var a = 0; a < count; a++) {
+      final legs = [for (final r in perLeg) RouteLeg.routed(r[a])];
+      if (wayBack) {
+        final outbound = PlannedRoute.join(legs);
+        try {
+          legs.add(
+            RouteLeg.routed(
+              await routeWayBack(
+                backend,
+                outbound: outbound.positions,
+                back: query(last, returnVariant),
+                cancel: token,
+              ),
+            ),
+          );
+        } on RoutingException catch (e) {
+          // As one request per alternative did: the first alternative's
+          // failure is the plan's, a later one's ends the list.
+          if (a == 0 || e.kind == RoutingErrorKind.cancelled) rethrow;
+          break;
+        }
+      }
+      out.add(legs);
+    }
+    return out;
   }
 
   /// The failure a route of several legs reports: a cancellation as that,

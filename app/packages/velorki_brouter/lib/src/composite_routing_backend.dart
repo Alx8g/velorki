@@ -4,6 +4,7 @@ import 'local_routing_backend.dart';
 import 'route_query.dart';
 import 'route_result.dart';
 import 'routing_backend.dart';
+import 'routing_backend.dart' as velorki show routeAlternatives;
 import 'routing_exception.dart';
 import 'segments_manifest.dart';
 import 'tiles.dart';
@@ -89,7 +90,7 @@ class RoutingDecision {
 ///
 /// It never routes locally on partial coverage: BRouter reads a missing tile
 /// as empty land and would silently return a detour, or nothing.
-class CompositeRoutingBackend implements RoutingBackend {
+class CompositeRoutingBackend implements AlternativesRoutingBackend {
   /// Creates a composite backend.
   ///
   /// [localTiles] is called for every decision (it is cheap — a `Set` the app
@@ -210,6 +211,27 @@ class CompositeRoutingBackend implements RoutingBackend {
 
     final backend = decision.source == RoutingSource.local ? local! : remote!;
     final result = await backend.route(q, cancel: cancel);
+    _lastSource = decision.source;
+    return result;
+  }
+
+  @override
+  Future<List<RouteResult>> routeAlternatives(
+    RouteQuery q, {
+    int count = 4,
+    CancelToken? cancel,
+  }) async {
+    final decision = decide(q);
+    final failure = decision.failure;
+    if (failure != null) throw failure;
+
+    final backend = decision.source == RoutingSource.local ? local! : remote!;
+    final result = await velorki.routeAlternatives(
+      backend,
+      q,
+      count: count,
+      cancel: cancel,
+    );
     _lastSource = decision.source;
     return result;
   }

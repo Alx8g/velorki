@@ -413,6 +413,202 @@ void main() {
     );
   });
 
+  group('alternatives from one run', () {
+    late LocalRoutingBackend backend;
+
+    setUp(() {
+      backend = LocalRoutingBackend(
+        segmentsDir: segmentsDir ?? '/unset',
+        profilesDir: profilesDir,
+        maxMemMb: 64,
+      );
+    });
+
+    tearDown(() => backend.dispose());
+
+    test(
+      'each is what route returns for that alternative',
+      () async {
+        final all = await backend.routeAlternatives(funchalToMachico);
+        expect(all, hasLength(greaterThanOrEqualTo(2)));
+        for (var i = 0; i < all.length; i++) {
+          final one = await backend.route(
+            funchalToMachico.copyWith(alternativeIdx: i),
+          );
+          expect(jsonEncode(all[i].raw), jsonEncode(one.raw), reason: '$i');
+        }
+        expect(
+          {for (final r in all) r.lengthM},
+          hasLength(all.length),
+          reason: 'different routes',
+        );
+        // The query's own alternative does not matter.
+        final again = await backend.routeAlternatives(
+          funchalToMachico.copyWith(alternativeIdx: 3),
+          count: 2,
+        );
+        expect(again.map((r) => jsonEncode(r.raw)), [
+          for (final r in all.take(2)) jsonEncode(r.raw),
+        ]);
+      },
+      skip: skipReason,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'a cancel token stops them, and the backend routes again',
+      () async {
+        final cancel = CancelToken();
+        final pending = backend.routeAlternatives(
+          funchalToMachico,
+          cancel: cancel,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        cancel.cancel('the rider went back');
+        await expectLater(
+          pending,
+          throwsA(
+            isA<RoutingException>().having(
+              (e) => e.kind,
+              'kind',
+              RoutingErrorKind.cancelled,
+            ),
+          ),
+        );
+        expect(await backend.routeAlternatives(funchalToMachico, count: 1), [
+          isA<RouteResult>(),
+        ]);
+      },
+      skip: skipReason,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'off the tiles they fail as a route does',
+      () async {
+        final error = await backend
+            .route(germany)
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        expect(error, isA<RoutingException>());
+        await expectLater(
+          backend.routeAlternatives(germany),
+          throwsA(
+            isA<RoutingException>()
+                .having(
+                  (e) => e.kind,
+                  'kind',
+                  (error! as RoutingException).kind,
+                )
+                .having(
+                  (e) => e.message,
+                  'message',
+                  (error as RoutingException).message,
+                ),
+          ),
+        );
+      },
+      skip: skipReason,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+  });
+
+  group('with two workers', () {
+    late LocalRoutingBackend backend;
+    const other = RouteQuery(
+      points: [LatLng(32.74, -17.00), LatLng(32.65, -16.92)],
+    );
+
+    setUp(() {
+      backend = LocalRoutingBackend(
+        segmentsDir: segmentsDir ?? '/unset',
+        profilesDir: profilesDir,
+        workers: 2,
+      );
+    });
+
+    tearDown(() => backend.dispose());
+
+    test('one at a time needs only one isolate', () async {
+      await backend.route(funchalToMachico);
+      await backend.route(other);
+      expect(backend.workers, 2);
+      expect(backend.spawnedWorkers, 1);
+    }, skip: skipReason);
+
+    test(
+      'overlapping routes run side by side and come out the same',
+      () async {
+        final single = LocalRoutingBackend(
+          segmentsDir: segmentsDir ?? '/unset',
+          profilesDir: profilesDir,
+        );
+        addTearDown(single.dispose);
+        final expected = [
+          await single.route(funchalToMachico),
+          await single.route(other),
+          await single.route(funchalToMachico.copyWith(alternativeIdx: 1)),
+          await single.route(other.copyWith(profile: 'fastbike')),
+        ];
+
+        final queries = [
+          funchalToMachico,
+          other,
+          funchalToMachico.copyWith(alternativeIdx: 1),
+          other.copyWith(profile: 'fastbike'),
+        ];
+        final results = await Future.wait([
+          for (final q in queries) backend.route(q),
+        ]);
+        expect(backend.spawnedWorkers, 2);
+        for (var i = 0; i < queries.length; i++) {
+          expect(
+            jsonEncode(results[i].raw),
+            jsonEncode(expected[i].raw),
+            reason: '$i',
+          );
+        }
+      },
+      skip: skipReason,
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'cancelling one leaves the one beside it running',
+      () async {
+        final cancel = CancelToken();
+        final cancelled = backend.route(funchalToMachico, cancel: cancel);
+        final kept = backend.route(other);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        cancel.cancel('the rider went back');
+        await expectLater(
+          cancelled,
+          throwsA(
+            isA<RoutingException>().having(
+              (e) => e.kind,
+              'kind',
+              RoutingErrorKind.cancelled,
+            ),
+          ),
+        );
+        expect((await kept).lengthM, greaterThan(0));
+        expect(backend.spawnedWorkers, 2);
+      },
+      skip: skipReason,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test('dispose stops both isolates', () async {
+      await Future.wait([
+        backend.route(funchalToMachico),
+        backend.route(other),
+      ]);
+      expect(backend.spawnedWorkers, 2);
+      await backend.dispose();
+      expect(backend.spawnedWorkers, 0);
+      await expectLater(backend.route(other), throwsA(isA<RoutingException>()));
+    }, skip: skipReason);
+  });
+
   group('through the composite backend', () {
     late LocalRoutingBackend local;
     late CompositeRoutingBackend backend;

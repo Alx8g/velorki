@@ -278,12 +278,119 @@ void main() {
       'RoutingDecision(remote, 1 tiles, 1 missing)',
     );
   });
+
+  group('routeAlternatives', () {
+    test('on the device in one request, from the server one each', () async {
+      final local = _AlternativesLocal();
+      final remote = _CountedRemote(found: 4);
+      final b = composite(
+        local: local,
+        remote: remote,
+        tiles: {const TileName(-20, 30)},
+      );
+
+      final onDevice = await b.routeAlternatives(madeira, count: 3);
+      expect(onDevice, hasLength(3));
+      expect(local.alternativeCalls, [3]);
+      expect(local.calls, 0);
+      expect(b.lastSource, RoutingSource.local);
+
+      final remoteOnly = composite(remote: remote);
+      final served = await remoteOnly.routeAlternatives(madeira);
+      expect(served, hasLength(4));
+      expect(remote.asked, [0, 1, 2, 3]);
+      expect(remoteOnly.lastSource, RoutingSource.remote);
+    });
+
+    test('one each stops at the first that fails and keeps the rest', () async {
+      final remote = _CountedRemote(found: 2);
+      final out = await routeAlternatives(remote, madeira);
+      expect(out, hasLength(2));
+      expect(remote.asked, [0, 1, 2]);
+    });
+
+    test('one each fails when the first does, or on cancellation', () async {
+      await expectLater(
+        routeAlternatives(_CountedRemote(found: 0), madeira),
+        throwsA(isA<RoutingException>()),
+      );
+      final cancelled = _CountedRemote(found: 1, cancelAt: 1);
+      await expectLater(
+        routeAlternatives(cancelled, madeira),
+        throwsA(
+          isA<RoutingException>().having(
+            (e) => e.kind,
+            'kind',
+            RoutingErrorKind.cancelled,
+          ),
+        ),
+      );
+    });
+
+    test('missing tiles without a server fail before routing', () async {
+      final local = _AlternativesLocal();
+      final b = composite(local: local);
+      await expectLater(
+        b.routeAlternatives(madeira),
+        throwsA(
+          isA<RoutingException>().having(
+            (e) => e.kind,
+            'kind',
+            RoutingErrorKind.missingTiles,
+          ),
+        ),
+      );
+      expect(local.alternativeCalls, isEmpty);
+    });
+  });
 }
 
 class _CancellingRemote implements RoutingBackend {
   @override
   Future<RouteResult> route(RouteQuery q, {CancelToken? cancel}) async {
     if (cancel != null && cancel.isCancelled) throw cancel.toException();
+    return sample;
+  }
+}
+
+/// A local backend that answers alternatives without an isolate.
+class _AlternativesLocal extends FakeLocal {
+  final List<int> alternativeCalls = <int>[];
+
+  @override
+  Future<List<RouteResult>> routeAlternatives(
+    RouteQuery q, {
+    int count = 4,
+    CancelToken? cancel,
+  }) async {
+    alternativeCalls.add(count);
+    return List<RouteResult>.filled(count, sample);
+  }
+}
+
+/// A server that has [found] alternatives and says which it was asked for.
+class _CountedRemote implements RoutingBackend {
+  _CountedRemote({required this.found, this.cancelAt});
+
+  final int found;
+  final int? cancelAt;
+  final List<int> asked = <int>[];
+
+  @override
+  Future<RouteResult> route(RouteQuery q, {CancelToken? cancel}) async {
+    asked.add(q.alternativeIdx);
+    if (q.alternativeIdx == cancelAt) {
+      throw const RoutingException(
+        kind: RoutingErrorKind.cancelled,
+        message: 'cancelled',
+      );
+    }
+    if (q.alternativeIdx >= found) {
+      throw const RoutingException(
+        kind: RoutingErrorKind.noRoute,
+        message: 'no alternative',
+      );
+    }
     return sample;
   }
 }

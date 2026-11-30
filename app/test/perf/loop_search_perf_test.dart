@@ -10,6 +10,7 @@
 /// routings and the best loop's distance off the target.
 ///
 ///     VELORKI_NYC_SEGMENTS_DIR=/dir/with/W75_N40.rd5 \
+///     [VELORKI_ROUTING_WORKERS=1] \
 ///       flutter test test/perf/loop_search_perf_test.dart
 ///
 /// Skipped when `VELORKI_NYC_SEGMENTS_DIR` does not hold the tile.
@@ -18,6 +19,7 @@ library;
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:velorki/features/planner/data/routing_backend_provider.dart';
 import 'package:velorki/features/planner/domain/route_profile.dart';
 import 'package:velorki/features/smart_loop/application/smart_loop_controller.dart';
 import 'package:velorki/features/smart_loop/domain/loops.dart';
@@ -40,7 +42,13 @@ void main() {
   late LocalRoutingBackend backend;
   setUpAll(() {
     if (skip != null) return;
-    backend = LocalRoutingBackend(segmentsDir: dir!, profilesDir: _profiles);
+    backend = LocalRoutingBackend(
+      segmentsDir: dir!,
+      profilesDir: _profiles,
+      workers:
+          int.tryParse(Platform.environment['VELORKI_ROUTING_WORKERS'] ?? '') ??
+          onDeviceRoutingWorkers(),
+    );
   });
   tearDownAll(() async {
     if (skip != null) return;
@@ -63,7 +71,7 @@ void main() {
         final planner = LoopPlanner(
           backend: timed,
           strategies: <CandidateStrategy>[strategy],
-          concurrency: smartLoopOnDeviceConcurrency,
+          concurrency: smartLoopOnDeviceConcurrency(backend),
           timeout: const Duration(hours: 1),
           maxCandidates: queries.length,
           topN: queries.length,

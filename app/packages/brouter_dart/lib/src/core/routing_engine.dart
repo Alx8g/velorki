@@ -137,6 +137,12 @@ class RoutingEngine {
   /// engine (null: no byte-level caching, upstream behaviour).
   RawCellCache? rawCache;
 
+  /// Called with every alternative [doRun] computes, in order, the moment
+  /// it is found (not upstream API). Upstream computes alternatives 0 to
+  /// n - 1 on the way to alternative n and keeps only that one;
+  /// `BRouter.routeAlternatives` keeps them all from one run.
+  void Function(int index, OsmTrack track)? alternativeListener;
+
   RoutingEngine(
     String? outfileBase,
     String? logfileBase,
@@ -304,6 +310,7 @@ class RoutingEngine {
           _alternativeIndex = i;
           _outfile = filename;
         } else {
+          alternativeListener?.call(i, track);
           if (i == routingContext.getAlternativeIdx(0, 3)) {
             if ('CSV' == reportFormat) {
               final filename = '$_outfileBase$i.csv';
