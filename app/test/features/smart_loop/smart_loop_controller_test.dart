@@ -119,7 +119,11 @@ void main() {
       await container
           .read(smartLoopControllerProvider.notifier)
           .search(
-            const LoopRequest(start: _start, targetM: 40000, profile: 'mtb'),
+            LoopRequest(
+              start: _start,
+              targetM: 40000,
+              profile: RouteProfile.mtb.engineName,
+            ),
           );
 
       final best = container.read(smartLoopControllerProvider).current!;
@@ -131,6 +135,28 @@ void main() {
       expect(planner.waypoints, hasLength(1));
       expect(planner.waypoints.single.kind, WaypointKind.start);
       expect(planner.canSave, isTrue);
+    });
+
+    test('every bike engine profile survives into the planner', () async {
+      for (final profile in RouteProfile.values) {
+        final container = _container(FakeLoopBackend());
+
+        await container
+            .read(smartLoopControllerProvider.notifier)
+            .search(
+              LoopRequest(
+                start: _start,
+                targetM: 40000,
+                profile: profile.engineName,
+              ),
+            );
+
+        expect(
+          container.read(plannerControllerProvider).options.profile,
+          profile,
+          reason: '${profile.engineName} must not fall back to the default',
+        );
+      }
     });
 
     test('progress counts queries that failed as well', () async {
@@ -234,6 +260,39 @@ void main() {
     /// directions come back nearer the target, so each one outranks the
     /// last.
     Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+    test('the first arriving loop keeps the bike it was routed for', () async {
+      final backend = _GatedBackend();
+      final container = _container(backend);
+      final controller = container.read(smartLoopControllerProvider.notifier);
+      final run = controller.search(
+        LoopRequest(
+          start: _start,
+          targetM: 40000,
+          profile: RouteProfile.fastbike.engineName,
+        ),
+      );
+      await settle();
+
+      await backend.releaseNext();
+
+      expect(container.read(smartLoopControllerProvider).running, isTrue);
+      expect(
+        container.read(smartLoopControllerProvider).candidates,
+        hasLength(1),
+      );
+      expect(
+        container.read(plannerControllerProvider).options.profile,
+        RouteProfile.fastbike,
+      );
+
+      await backend.releaseAll();
+      await run;
+      expect(
+        container.read(plannerControllerProvider).options.profile,
+        RouteProfile.fastbike,
+      );
+    });
 
     test('arriving loops do not move a loop the rider chose', () async {
       final backend = _GatedBackend();
