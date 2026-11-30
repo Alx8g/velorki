@@ -29,13 +29,17 @@ enum RouteProfile {
   /// Speed a rider of this profile is assumed to keep, in km/h.
   final double typicalSpeedKmh;
 
-  /// The profile with this [brouterName], or [fallback] when none matches.
+  /// The profile with this [brouterName] or [engineName], or [fallback]
+  /// when neither matches.
+  ///
+  /// Stored routes carry the upstream name; a routing query carries the
+  /// engine name. Both mean the same bike here.
   static RouteProfile fromName(
     String? name, {
     RouteProfile fallback = RouteProfile.trekking,
   }) {
     for (final p in RouteProfile.values) {
-      if (p.brouterName == name) return p;
+      if (p.brouterName == name || p.engineName == name) return p;
     }
     return fallback;
   }
