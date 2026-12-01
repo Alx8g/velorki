@@ -44,11 +44,11 @@ export '../application/assistant_sheet_memory.dart' show AssistantMode;
 /// "A hilly 60 km loop from here past the lake", as a text field; or, with a
 /// route on the map, a question about it.
 ///
-/// The AI's card, in the Plan tab's sheet slot in place of the planner's
-/// card: it rests as high as the planner's card rests, under the same bar
-/// and beside the same rail, turned with the shell sideways, and is pulled up
-/// to read a long answer. It is no modal: the map above it is the planner's
-/// map as ever, panned, zoomed and tapped as with the planner's card up.
+/// The AI's card, over the planner's card in a layer over the app (see
+/// `showAssistantLayer`): it rests as high as the planner's card rests, over
+/// the bar, or the rail sideways, turned with the shell, and is pulled up to
+/// read a long answer. It is no modal: the map above it is the planner's map
+/// as ever, panned, zoomed and tapped as with the planner's card up.
 ///
 /// It goes with [onClose]: swiped away (`null`), or with the intent that was
 /// handed over — a [LoopIntent] means a loop search is already running and
@@ -671,10 +671,11 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
 
   @override
   Widget build(BuildContext context) {
-    // The tab's own: its padding counts the bar, or the rail sideways,
-    // as the planner's card's does.
+    // In its layer over the shell (see showAssistantLayer) the media does
+    // not count the bar or the rail: the stops are worked out as if it did,
+    // so the card rests and opens exactly as the planner's card under it.
     final layout = ShellLayout.of(context);
-    final geometry = SheetGeometry.of(context);
+    final geometry = SheetGeometry.overShell(MediaQuery.of(context), layout);
     final turns = shellQuarterTurns(layout);
     _length = geometry.length;
 
@@ -740,9 +741,9 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
     final theme = Theme.of(context);
     final layout = ShellLayout.of(context);
     final sideways = turns != 0;
-    // Sideways the turned sheet's end lies under the rail: the content,
-    // upright again, keeps clear of it there, as the planner's does.
-    final end = sideways ? geometry.endInset : 0.0;
+    // The card lies over the rail sideways, as over the bar upright: its
+    // content keeps clear of the phone's own safe area at that end only.
+    final end = sideways ? geometry.viewEndInset : 0.0;
     return Padding(
       padding: EdgeInsets.only(bottom: _focused ? media.viewInsets.bottom : 0),
       child: LayoutBuilder(
@@ -900,9 +901,8 @@ class _AssistantSheetState extends ConsumerState<AssistantSheet> {
     // under the keyboard (the planner's search has it) nothing shows anyway.
     final keyboard = media.viewInsets.bottom > 0;
     _keepFieldOverKeyboard(_focused ? media.viewInsets.bottom : 0);
-    // Upright the bar floats over the card's end, as over the planner's
-    // card; sideways the rail is beside the content, and the home
-    // indicator under it.
+    // The card lies over the bar: only the home indicator is under its
+    // end upright; sideways it is under the content's side too.
     final bottomSafe = keyboard ? 0.0 : media.padding.bottom;
     _coveredEnd = bottomSafe;
     // Sideways the keyboard comes up across the card, not under it: the
