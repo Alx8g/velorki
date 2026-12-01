@@ -154,6 +154,7 @@ class BleSources extends _$BleSources {
         wheelCircumferenceM: () =>
             ref.read(sensorSettingsProvider).wheelCircumferenceM,
         onLinkChanged: _publish,
+        clock: ref.read(sensorClockProvider),
       );
       _sources[device.id] = source;
       ref.read(sensorHubProvider.notifier).register(source);

@@ -16,6 +16,14 @@ List<int> _crank(int revolutions, int eventTime) => <int>[
   ..._le16(eventTime),
 ];
 
+/// A Cycling Power packet with crank data.
+List<int> _powerCrank(int powerW, int revolutions, int eventTime) => <int>[
+  ..._le16(0x20),
+  ..._le16(powerW),
+  ..._le16(revolutions),
+  ..._le16(eventTime),
+];
+
 List<int> _le16(int value) => <int>[value & 0xFF, (value >> 8) & 0xFF];
 
 List<int> _le32(int value) => <int>[
@@ -187,17 +195,160 @@ void main() {
       expect(update.cadenceRpm, closeTo(120, 0.1), reason: 'two turns');
     });
 
-    test('says nothing while the event time stands still', () {
-      final tracker = CscTracker()
-        ..add(_crank(40, 512), at: at, wheelCircumferenceM: 2.105);
-      expect(
-        tracker.add(
-          _crank(40, 512),
-          at: at.add(const Duration(seconds: 1)),
-          wheelCircumferenceM: 2.105,
-        ),
-        isNull,
+    test('keeps steady fifteen rpm pedalling above zero', () {
+      final tracker = CscTracker();
+      var eventTime = 0;
+
+      double? cadenceAt(int seconds, int revolutions) => tracker
+          .add(
+            _crank(revolutions, eventTime),
+            at: at.add(Duration(seconds: seconds)),
+            wheelCircumferenceM: 2.105,
+          )
+          ?.cadenceRpm;
+
+      tracker.add(_crank(40, eventTime), at: at, wheelCircumferenceM: 2.105);
+      // One turn every four seconds is 15 rpm. The unchanged packets between
+      // turns are slow pedalling, not a coast.
+      for (final seconds in <int>[1, 2, 3]) {
+        expect(cadenceAt(seconds, 40), isNull);
+      }
+      eventTime += _ticks(4);
+      expect(cadenceAt(4, 41), closeTo(15, 0.1));
+
+      for (final seconds in <int>[5, 6, 7]) {
+        expect(cadenceAt(seconds, 41), isNull);
+      }
+      eventTime += _ticks(4);
+      expect(cadenceAt(8, 42), closeTo(15, 0.1));
+    });
+
+    test('reports a coasting crank as zero, throttled, then re-baselines', () {
+      final tracker = CscTracker();
+      var eventTime = 0;
+
+      double? cadenceAt(int seconds, int revolutions) => tracker
+          .add(
+            _crank(revolutions, eventTime),
+            at: at.add(Duration(seconds: seconds)),
+            wheelCircumferenceM: 2.105,
+          )
+          ?.cadenceRpm;
+
+      tracker.add(_crank(40, eventTime), at: at, wheelCircumferenceM: 2.105);
+      eventTime += _ticks(1);
+      expect(cadenceAt(1, 41), closeTo(60, 0.1));
+
+      // Four seconds with the same crank event time is a slow or paused
+      // moment; five is a coast.
+      for (final seconds in <int>[2, 3, 4, 5]) {
+        expect(cadenceAt(seconds, 41), isNull);
+      }
+      expect(cadenceAt(6, 41), 0);
+      // The zero is kept fresh rather than repeated at packet rate.
+      for (final seconds in <int>[7, 8, 9]) {
+        expect(cadenceAt(seconds, 41), isNull);
+      }
+      expect(cadenceAt(10, 41), 0);
+
+      // No crank event stamped the ten seconds of coasting, but the sensor's
+      // underlying clock went on running: the first new crank event is stamped
+      // ten seconds after the last one. Carrying those ten seconds into the
+      // difference would make a meaningless average, so that packet only
+      // re-baselines the counters.
+      eventTime = (eventTime + _ticks(10)) & 0xFFFF;
+      expect(cadenceAt(11, 42), isNull);
+      eventTime = (eventTime + _ticks(1)) & 0xFFFF;
+      expect(cadenceAt(12, 43), closeTo(60, 0.1));
+    });
+
+    test(
+      're-baselines a crank event after the event clock can have wrapped',
+      () {
+        final tracker = CscTracker();
+        var eventTime = 0;
+
+        double? cadenceAt(int seconds, int revolutions) => tracker
+            .add(
+              _crank(revolutions, eventTime),
+              at: at.add(Duration(seconds: seconds)),
+              wheelCircumferenceM: 2.105,
+            )
+            ?.cadenceRpm;
+
+        tracker.add(_crank(40, eventTime), at: at, wheelCircumferenceM: 2.105);
+        eventTime += _ticks(1);
+        expect(cadenceAt(1, 41), closeTo(60, 0.1));
+
+        // No packets arrive during a seventy second coast. The sensor clock
+        // still advances seventy seconds to the first pedal stroke after it,
+        // which the sixteen-bit counter remembers as only six. Differencing
+        // those two event times would report a bogus 10 rpm.
+        eventTime = (eventTime + _ticks(70)) & 0xFFFF;
+        expect(cadenceAt(71, 42), isNull);
+        eventTime = (eventTime + _ticks(1)) & 0xFFFF;
+        expect(cadenceAt(72, 43), closeTo(60, 0.1));
+      },
+    );
+
+    test('re-baselines a coast that lands exactly on the event clock wrap', () {
+      final tracker = CscTracker();
+      var eventTime = 0;
+
+      double? cadenceAt(int seconds, int revolutions) => tracker
+          .add(
+            _crank(revolutions, eventTime),
+            at: at.add(Duration(seconds: seconds)),
+            wheelCircumferenceM: 2.105,
+          )
+          ?.cadenceRpm;
+
+      tracker.add(_crank(40, eventTime), at: at, wheelCircumferenceM: 2.105);
+      eventTime += _ticks(1);
+      expect(cadenceAt(1, 41), closeTo(60, 0.1));
+
+      // Sixty-four seconds is exactly once around the uint16 event clock:
+      // the crank has turned, but its event time is the same one it had when
+      // the coast began.
+      eventTime = (eventTime + _ticks(64)) & 0xFFFF;
+      expect(cadenceAt(65, 42), isNull);
+      eventTime = (eventTime + _ticks(1)) & 0xFFFF;
+      expect(cadenceAt(66, 43), closeTo(60, 0.1));
+    });
+
+    test('keeps the crank rollover arithmetic across a coast', () {
+      final tracker = CscTracker();
+      tracker.add(_crank(0xFFFF, 65024), at: at, wheelCircumferenceM: 2.105);
+      // One second later is 512 past the event-time wrap; one step past the
+      // revolution wrap is one turn.
+      final over = tracker.add(
+        _crank(0, 512),
+        at: at.add(const Duration(seconds: 1)),
+        wheelCircumferenceM: 2.105,
+      )!;
+      expect(over.cadenceRpm, closeTo(60, 0.1));
+
+      final coasting = tracker.add(
+        _crank(0, 512),
+        at: at.add(const Duration(seconds: 6)),
+        wheelCircumferenceM: 2.105,
+      )!;
+      expect(coasting.cadenceRpm, 0);
+
+      // Six seconds after the last turn, the first moving packet is the new
+      // baseline; the second is 60 rpm again.
+      final baseline = tracker.add(
+        _crank(1, (512 + _ticks(6)) & 0xFFFF),
+        at: at.add(const Duration(seconds: 7)),
+        wheelCircumferenceM: 2.105,
       );
+      expect(baseline, isNull);
+      final resumed = tracker.add(
+        _crank(2, (512 + _ticks(7)) & 0xFFFF),
+        at: at.add(const Duration(seconds: 8)),
+        wheelCircumferenceM: 2.105,
+      )!;
+      expect(resumed.cadenceRpm, closeTo(60, 0.1));
     });
 
     test('reports a standing wheel as zero once, then falls silent', () {
@@ -327,40 +478,118 @@ void main() {
 
   group('cycling power tracker', () {
     test('reports the watts of the first packet and no cadence', () {
-      final update = CyclingPowerTracker().add(<int>[
-        ..._le16(0x20),
-        ..._le16(210),
-        ..._le16(12),
-        ..._le16(0),
-      ])!;
+      final update = CyclingPowerTracker().add(
+        _powerCrank(210, 12, 0),
+        at: at,
+      )!;
       expect(update.powerW, 210);
       expect(update.cadenceRpm, isNull);
     });
 
     test('derives a cadence from two crank counters', () {
       final tracker = CyclingPowerTracker()
-        ..add(<int>[..._le16(0x20), ..._le16(210), ..._le16(12), ..._le16(0)]);
-      final update = tracker.add(<int>[
-        ..._le16(0x20),
-        ..._le16(215),
-        ..._le16(13),
-        ..._le16(_ticks(60 / 90)),
-      ])!;
+        ..add(_powerCrank(210, 12, 0), at: at);
+      final update = tracker.add(
+        _powerCrank(215, 13, _ticks(60 / 90)),
+        at: at.add(const Duration(seconds: 1)),
+      )!;
       expect(update.powerW, 215);
       expect(update.cadenceRpm, closeTo(90, 0.1));
     });
 
-    test('says nothing about cadence while the crank stands still', () {
-      final tracker = CyclingPowerTracker()
-        ..add(<int>[..._le16(0x20), ..._le16(0), ..._le16(12), ..._le16(512)]);
-      final update = tracker.add(<int>[
-        ..._le16(0x20),
-        ..._le16(0),
-        ..._le16(12),
-        ..._le16(512),
-      ])!;
-      expect(update.powerW, 0);
-      expect(update.cadenceRpm, isNull);
+    test('reports a coasting crank as zero, throttled, then re-baselines', () {
+      final tracker = CyclingPowerTracker();
+      var eventTime = 0;
+
+      CyclingPowerUpdate updateAt(int seconds, int powerW, int revolutions) =>
+          tracker.add(
+            _powerCrank(powerW, revolutions, eventTime),
+            at: at.add(Duration(seconds: seconds)),
+          )!;
+
+      tracker.add(_powerCrank(210, 12, eventTime), at: at);
+      eventTime += _ticks(1);
+      final pedalling = updateAt(1, 215, 13);
+      expect(pedalling.powerW, 215);
+      expect(pedalling.cadenceRpm, closeTo(60, 0.1));
+
+      for (final seconds in <int>[2, 3, 4, 5]) {
+        final update = updateAt(seconds, 0, 13);
+        expect(update.powerW, 0);
+        expect(update.cadenceRpm, isNull);
+      }
+      expect(updateAt(6, 0, 13).cadenceRpm, 0);
+      // The zero is kept fresh rather than repeated at packet rate.
+      for (final seconds in <int>[7, 8, 9]) {
+        expect(updateAt(seconds, 0, 13).cadenceRpm, isNull);
+      }
+      expect(updateAt(10, 0, 13).cadenceRpm, 0);
+
+      // No crank event stamped the ten seconds of coasting, but the sensor's
+      // underlying clock went on running: the first new crank event is stamped
+      // ten seconds after the last one, so it is only the new baseline. The
+      // watts in it are still a reading.
+      eventTime = (eventTime + _ticks(10)) & 0xFFFF;
+      final baseline = updateAt(11, 180, 14);
+      expect(baseline.powerW, 180);
+      expect(baseline.cadenceRpm, isNull);
+      eventTime = (eventTime + _ticks(1)) & 0xFFFF;
+      final resumed = updateAt(12, 190, 15);
+      expect(resumed.powerW, 190);
+      expect(resumed.cadenceRpm, closeTo(60, 0.1));
+    });
+
+    test(
+      're-baselines a crank event after the event clock can have wrapped',
+      () {
+        final tracker = CyclingPowerTracker();
+        var eventTime = 0;
+
+        CyclingPowerUpdate updateAt(int seconds, int powerW, int revolutions) =>
+            tracker.add(
+              _powerCrank(powerW, revolutions, eventTime),
+              at: at.add(Duration(seconds: seconds)),
+            )!;
+
+        tracker.add(_powerCrank(200, 20, eventTime), at: at);
+        eventTime += _ticks(1);
+        expect(updateAt(1, 210, 21).cadenceRpm, closeTo(60, 0.1));
+
+        // Seventy seconds later the sensor clock has gone all the way round and
+        // six seconds further; the modular difference is no cadence.
+        eventTime = (eventTime + _ticks(70)) & 0xFFFF;
+        final baseline = updateAt(71, 220, 22);
+        expect(baseline.powerW, 220);
+        expect(baseline.cadenceRpm, isNull);
+        eventTime = (eventTime + _ticks(1)) & 0xFFFF;
+        expect(updateAt(72, 230, 23).cadenceRpm, closeTo(60, 0.1));
+      },
+    );
+
+    test('keeps the crank rollover arithmetic across a coast', () {
+      final tracker = CyclingPowerTracker();
+      tracker.add(_powerCrank(200, 0xFFFF, 65024), at: at);
+      final over = tracker.add(
+        _powerCrank(210, 0, 512),
+        at: at.add(const Duration(seconds: 1)),
+      )!;
+      expect(over.cadenceRpm, closeTo(60, 0.1));
+
+      final coasting = tracker.add(
+        _powerCrank(0, 0, 512),
+        at: at.add(const Duration(seconds: 6)),
+      )!;
+      expect(coasting.cadenceRpm, 0);
+      final baseline = tracker.add(
+        _powerCrank(180, 1, (512 + _ticks(6)) & 0xFFFF),
+        at: at.add(const Duration(seconds: 7)),
+      )!;
+      expect(baseline.cadenceRpm, isNull);
+      final resumed = tracker.add(
+        _powerCrank(190, 2, (512 + _ticks(7)) & 0xFFFF),
+        at: at.add(const Duration(seconds: 8)),
+      )!;
+      expect(resumed.cadenceRpm, closeTo(60, 0.1));
     });
   });
 
