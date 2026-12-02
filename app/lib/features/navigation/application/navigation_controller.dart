@@ -614,13 +614,13 @@ class NavigationController extends _$NavigationController {
     // rejoin is aimed from the last corner they actually rode. The same gate
     // the machine restores on, so the two never disagree about where the
     // rider stands.
-    if (onPlan.distanceM <= snapThresholdM(snapshot.accuracyM)) {
+    if (onPlan.nearestDistanceM <= snapThresholdM(snapshot.accuracyM)) {
       _planAlongM = onPlan.alongM;
     }
 
     final decision = machine.update(
       position: position,
-      distanceFromRouteM: onPlan.distanceM,
+      distanceFromRouteM: onPlan.nearestDistanceM,
       alongM: _planAlongM,
       speedMps: snapshot.speedMps,
       headingDeg: snapshot.headingDeg,
@@ -684,8 +684,8 @@ class NavigationController extends _$NavigationController {
     }
   }
 
-  /// How far [position] is from the branch of [detour], or `null` when there
-  /// is no detour.
+  /// How far [position] is from the nearest point of the branch of [detour],
+  /// or `null` when there is no detour.
   ///
   /// The branch is a route being followed fix by fix exactly as the plan is,
   /// so it gets the same treatment: its cumulative distances are computed once
@@ -716,7 +716,7 @@ class NavigationController extends _$NavigationController {
     );
     _detourSegment = projection.segment;
     _detourProjectionAlongM = projection.alongM;
-    return projection.distanceM;
+    return projection.nearestDistanceM;
   }
 
   /// Drops the detour projection cache.

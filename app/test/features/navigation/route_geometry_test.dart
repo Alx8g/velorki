@@ -32,20 +32,26 @@ List<LatLng> _uTurnLine() => <LatLng>[
   for (var i = 4; i >= 0; i--) _at(i * 100.0, asideM: 100),
 ];
 
-/// Exactly five hundred metres north and then south again over the same
+/// Exactly [legM] metres north and then south again over the same
 /// coordinates, in fifty-metre segments.
-List<LatLng> _outAndBackLine() => <LatLng>[
-  for (var i = 0; i <= 10; i++) _at(i * 50.0),
-  for (var i = 9; i >= 0; i--) _at(i * 50.0),
-];
+List<LatLng> _outAndBackLine({double legM = 500}) {
+  final steps = legM ~/ 50;
+  return <LatLng>[
+    for (var i = 0; i <= steps; i++) _at(i * 50.0),
+    for (var i = steps - 1; i >= 0; i--) _at(i * 50.0),
+  ];
+}
 
-/// A kilometre north, across [apartM] metres, and a kilometre south again,
-/// in fifty-metre segments on the long legs.
-List<LatLng> _parallelReturnLine(double apartM) => <LatLng>[
-  for (var i = 0; i <= 20; i++) _at(i * 50.0),
-  _at(1000, asideM: apartM),
-  for (var i = 19; i >= 0; i--) _at(i * 50.0, asideM: apartM),
-];
+/// [legM] metres north, across [apartM] metres, and the same way south
+/// again, in fifty-metre segments on the long legs.
+List<LatLng> _parallelReturnLine(double apartM, {double legM = 1000}) {
+  final steps = legM ~/ 50;
+  return <LatLng>[
+    for (var i = 0; i <= steps; i++) _at(i * 50.0),
+    _at(legM, asideM: apartM),
+    for (var i = steps - 1; i >= 0; i--) _at(i * 50.0, asideM: apartM),
+  ];
+}
 
 /// The point [east] metres east and [north] metres north of 48°/11°.
 LatLng _xy(double east, double north) => _at(north, asideM: east);
@@ -244,8 +250,7 @@ void main() {
       },
     );
 
-    test('matches the full projection through an off-route excursion and '
-        'back', () {
+    test('follows an off-route excursion without jumping backwards', () {
       final line = _denseLine();
       final fixes = <LatLng>[
         _at(105),
@@ -256,7 +261,21 @@ void main() {
         _at(605, asideM: 20),
       ];
 
-      _expectWindowedMatchesFull(line, fixes);
+      final windowed = _windowedSeries(line, fixes);
+
+      // Continuity is allowed to cost a few metres of along-route precision
+      // while the fix is far off the line, but not to reverse the ride.
+      for (var i = 1; i < windowed.length; i++) {
+        expect(
+          windowed[i].alongM,
+          greaterThan(windowed[i - 1].alongM),
+          reason: 'fix $i',
+        );
+      }
+      expect(windowed[2].alongM, closeTo(300, 5.5));
+      expect(windowed[3].alongM, closeTo(410, 5.5));
+      expect(windowed.last.alongM, closeTo(605, 0.5));
+      expect(windowed.last.distanceM, closeTo(20, 0.5));
     });
 
     test('finds the rider again after a jump ahead beyond the window', () {
@@ -324,6 +343,28 @@ void main() {
       expect(windowed.last.alongM, closeTo(350, 0.1));
     });
 
+    test('a sparse jump onto an exact out-and-back return leg is forward', () {
+      final line = _outAndBackLine(legM: 1000);
+      final cumulative = cumulativeDistances(line);
+      // Seven hundred metres past the turnaround on the return leg is the
+      // same physical place as three hundred metres out. Both continuity
+      // penalties saturate at the cap there, but the uncapped backward jump
+      // is still the heavier one.
+      final fix = pointAlong(line, cumulative, 1700);
+
+      final projection = projectOnLineWindowed(
+        line,
+        fix,
+        cumulative: cumulative,
+        lastSegment: 19,
+        lastAlongM: 1000,
+        headingDeg: null,
+      );
+
+      expect(projection.alongM, closeTo(1700, 0.5));
+      expect(projection.distanceM, lessThan(0.01));
+    });
+
     test('a course breaks an exact overlap tie before there is history', () {
       final line = _outAndBackLine();
       final cumulative = cumulativeDistances(line);
@@ -337,20 +378,97 @@ void main() {
       );
 
       expect(projection.alongM, closeTo(550, 0.1));
+
+      final outward = projectOnLineWindowed(
+        line,
+        fix,
+        cumulative: cumulative,
+        headingDeg: 0,
+      );
+      expect(outward.alongM, closeTo(450, 0.1));
     });
 
-    test('a jump onto a parallel return leg twenty metres away is found at '
-        'once', () {
-      final line = _parallelReturnLine(20);
+    test(
+      'noise nearer the opposite parallel pass stays on the current one',
+      () {
+        final line = _parallelReturnLine(30, legM: 500);
+        final cumulative = cumulativeDistances(line);
+        final first = pointAlong(line, cumulative, 250);
+        // Twenty metres from the outward leg and ten from the return one, with
+        // the two passes over five hundred metres apart along the route. The
+        // local answer is outside the fifteen-metre fallback distance, so the
+        // whole line is searched; the jump penalty is what keeps the noise
+        // from becoming a thousand-metre leap through the ride.
+        final noisy = _xy(20, 250);
+
+        final windowed = _windowedSeries(line, <LatLng>[first, noisy]);
+
+        expect(windowed.first.alongM, closeTo(250, 0.1));
+        expect(windowed.last.distanceM, closeTo(20, 0.5));
+        expect(windowed.last.alongM, closeTo(250, 0.5));
+      },
+    );
+
+    test('a bogus opposite course does not jump noise to the other pass', () {
+      final line = _parallelReturnLine(30, legM: 500);
+      final cumulative = cumulativeDistances(line);
+      final firstProjection = projectOnLineWindowed(
+        line,
+        pointAlong(line, cumulative, 250),
+        cumulative: cumulative,
+      );
+      // The same twenty-versus-ten-metre noise as above, now with a course
+      // exactly backwards on the outward leg. At this scale a standstill or
+      // low-speed course is not evidence that can overcome ten metres of
+      // lateral geometry.
+      final noisy = projectOnLineWindowed(
+        line,
+        _xy(20, 250),
+        cumulative: cumulative,
+        lastSegment: firstProjection.segment,
+        lastAlongM: firstProjection.alongM,
+        headingDeg: 180,
+      );
+
+      expect(noisy.distanceM, closeTo(20, 0.5));
+      expect(noisy.nearestDistanceM, closeTo(10, 0.5));
+      expect(noisy.alongM, closeTo(250, 0.5));
+      expect(noisy.segment, lessThan(10));
+    });
+
+    test('a jump onto a parallel return leg is found when the evidence is '
+        'clear', () {
+      final line = _parallelReturnLine(100);
       // From 300 m on the outward leg to the point opposite 500 m on the
-      // return leg: 1520 m along the route, far outside the local window but
-      // only twenty metres from the leg the rider was on.
+      // return leg: 1520 m along the route, far outside the local window.
+      // The legs are a hundred metres apart, so the exact match on the
+      // return leg is strong enough evidence to outweigh the continuity
+      // penalty; twenty metres away it would not be.
       final fixes = _pointsAlong(line, const <double>[300, 1520]);
 
       final windowed = _windowedSeries(line, fixes);
 
       expect(windowed.first.alongM, closeTo(300, 0.1));
       expect(windowed.last.alongM, closeTo(1520, 0.1));
+      expect(windowed.last.distanceM, lessThan(0.01));
+    });
+
+    test('an exact match far ahead is found once the old pass is plainly '
+        'wrong', () {
+      final line = _parallelReturnLine(100, legM: 2000);
+      final cumulative = cumulativeDistances(line);
+      final rejoinAlong = cumulative.last - 250;
+      // More than three and a half kilometres along the route from the
+      // first fix, but exactly on the return leg. The old pass is a hundred
+      // metres away, so only continuity is against the jump; an uncapped
+      // penalty for that distance along the line would outweigh the exact
+      // match and hold the rider to the old pass.
+      final fixes = _pointsAlong(line, <double>[250, rejoinAlong]);
+
+      final windowed = _windowedSeries(line, fixes);
+
+      expect(windowed.first.alongM, closeTo(250, 0.1));
+      expect(windowed.last.alongM, closeTo(rejoinAlong, 0.1));
       expect(windowed.last.distanceM, lessThan(0.01));
     });
 
@@ -370,6 +488,8 @@ void main() {
       final cumulative = cumulativeDistances(line);
       final centreAlong = cumulative[40];
       final alongs = <double>[
+        centreAlong - 300,
+        centreAlong - 120,
         centreAlong - 30,
         centreAlong,
         centreAlong + 30,

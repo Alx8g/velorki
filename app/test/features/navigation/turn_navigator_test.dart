@@ -39,6 +39,17 @@ const TurnHint _left = TurnHint(
 );
 const TurnHint _end = TurnHint(pointIndex: 20, kind: TurnKind.end);
 
+/// A square loop: east, north, west, south, 500 m a side, back at its start.
+List<LatLng> _squareLoop() => <LatLng>[
+  for (var i = 0; i <= 5; i++) LatLng(_lat0, _lon0 + i * 100 / _mPerDegLon),
+  for (var i = 1; i <= 5; i++)
+    LatLng(_lat0 + i * 100 / _mPerDegLat, _lon0 + 500 / _mPerDegLon),
+  for (var i = 1; i <= 5; i++)
+    LatLng(_lat0 + 500 / _mPerDegLat, _lon0 + (500 - i * 100) / _mPerDegLon),
+  for (var i = 1; i <= 5; i++)
+    LatLng(_lat0 + (500 - i * 100) / _mPerDegLat, _lon0),
+];
+
 TurnNavigator _navigator({List<TurnHint>? turns}) =>
     TurnNavigator(line: _line, turns: turns ?? const [_left, _end]);
 
@@ -308,27 +319,17 @@ void main() {
   });
 
   test('a loop is not an arrival at its own start', () {
-    // A square: east, north, west, south, 500 m a side, back to the start.
     // Saved before turn hints existed, so it carries none, which used to
     // make "near the end" enough for an arrival.
-    final square = <LatLng>[
-      for (var i = 0; i <= 5; i++) LatLng(_lat0, _lon0 + i * 100 / _mPerDegLon),
-      for (var i = 1; i <= 5; i++)
-        LatLng(_lat0 + i * 100 / _mPerDegLat, _lon0 + 500 / _mPerDegLon),
-      for (var i = 1; i <= 5; i++)
-        LatLng(
-          _lat0 + 500 / _mPerDegLat,
-          _lon0 + (500 - i * 100) / _mPerDegLon,
-        ),
-      for (var i = 1; i <= 5; i++)
-        LatLng(_lat0 + (500 - i * 100) / _mPerDegLat, _lon0),
-    ];
+    final square = _squareLoop();
     final navigator = TurnNavigator(line: square, turns: const []);
 
     // The first fix sits a few metres from the start, which is also the
-    // end. It must count as the start.
+    // end. Five north and three east is nearer the last segment than the
+    // first, so distance on its own would count the ride as finished; the
+    // continuity anchor at the start is what must count it as the start.
     final first = navigator.update(
-      LatLng(_lat0 + 3 / _mPerDegLat, _lon0 + 5 / _mPerDegLon),
+      LatLng(_lat0 + 5 / _mPerDegLat, _lon0 + 3 / _mPerDegLon),
     );
     expect(first.arrived, isFalse);
     expect(first.alongM, lessThan(50));
@@ -353,6 +354,27 @@ void main() {
       LatLng(_lat0 + 3 / _mPerDegLat, _lon0 + 2 / _mPerDegLon),
     );
     expect(home.arrived, isTrue);
+  });
+
+  test('a loop resumed near its end is anchored there', () {
+    final navigator = TurnNavigator(
+      line: _squareLoop(),
+      turns: const [],
+      resumeAlongM: 1950,
+    );
+
+    // Three north and twenty east is only three metres from the first
+    // segment but twenty from the last, far enough to search the whole line.
+    // An unanchored search would put the rider back at the start; resuming
+    // fifty metres from home must anchor the first match at that end instead.
+    final progress = navigator.update(
+      LatLng(_lat0 + 3 / _mPerDegLat, _lon0 + 20 / _mPerDegLon),
+    );
+
+    expect(progress.alongM, greaterThan(1950));
+    expect(progress.distanceFromRouteM, closeTo(20, 1));
+    expect(progress.remainingM, lessThan(50));
+    expect(progress.arrived, isTrue);
   });
 
   test('an exact out-and-back advances onto its return leg', () {

@@ -110,6 +110,37 @@ SavedRoute _longRoute() => SavedRoute(
   turns: const <TurnHint>[TurnHint(pointIndex: 100, kind: TurnKind.end)],
 );
 
+/// A kilometre north, across [apartM] metres, and a kilometre south again.
+SavedRoute _parallelSavedRoute(double apartM) {
+  const legM = 1000.0;
+  final geometry = <TrackPoint>[
+    for (var i = 0; i <= 20; i++) TrackPoint(_at(i * 50.0)),
+    TrackPoint(_at(legM, asideM: apartM)),
+    for (var i = 19; i >= 0; i--) TrackPoint(_at(i * 50.0, asideM: apartM)),
+  ];
+  return SavedRoute(
+    id: 'parallel-${apartM.round()}',
+    name: 'There and back',
+    source: RouteSource.planned,
+    profile: RouteProfile.trekking,
+    createdAt: DateTime.utc(2026, 9, 12),
+    updatedAt: DateTime.utc(2026, 9, 12),
+    distanceM: legM * 2 + apartM,
+    ascentM: 0,
+    descentM: 0,
+    bounds: BoundingBox.fromPoints(<LatLng>[_at(0), _at(legM, asideM: apartM)]),
+    geometryBlob: PackedTrack.encode(geometry),
+    waypoints: <Waypoint>[
+      Waypoint(pos: _at(0)),
+      Waypoint(pos: _at(0, asideM: apartM)),
+    ],
+    options: const RoutingOptions(),
+    turns: <TurnHint>[
+      TurnHint(pointIndex: geometry.length - 1, kind: TurnKind.end),
+    ],
+  );
+}
+
 RouteResult _plannedRoute() => RouteResult(
   geometry: _geometry(),
   lengthM: 1000,
@@ -680,6 +711,51 @@ void main() {
         reason: 'finding the route again is not worth saying',
       );
     });
+
+    test(
+      'a repeated pass nearer than thirty metres restores the ride',
+      () async {
+        final route = _parallelSavedRoute(60);
+        final h = await _NavHarness.create(saved: route);
+        await h.follow(route.id);
+        await h.ride(300, headingDeg: null);
+
+        // A hundred metres to the outside of the outward pass is a real
+        // departure; continuity quite rightly keeps matching that pass.
+        await h.ride(310, asideM: -100, headingDeg: null);
+        await h.ride(330, asideM: -100, headingDeg: null);
+        expect(h.offRouteState, OffRouteState.guiding);
+
+        // Between the passes, forty metres from the outward one and twenty
+        // from the return one, the rider is physically back within snapping
+        // distance of the plan even though continuity still scores the
+        // outward pass as the match.
+        await h.ride(350, asideM: 40, headingDeg: null);
+
+        expect(h.offRouteState, OffRouteState.onRoute);
+        expect(h.detour, isNull);
+      },
+    );
+
+    test(
+      'fixes nearer a repeated pass than the stray limit are not off route',
+      () async {
+        final route = _parallelSavedRoute(155);
+        final h = await _NavHarness.create(saved: route);
+        await h.follow(route.id);
+        await h.ride(300, headingDeg: null);
+
+        // Ninety metres from the outward pass but only sixty-five from the
+        // return one. Continuity still chooses the outward pass, yet the
+        // geometric distance to the plan is what stray detection must use.
+        await h.ride(310, asideM: 90, headingDeg: null);
+        await h.ride(330, asideM: 90, headingDeg: null);
+
+        expect(h.offRouteState, OffRouteState.onRoute);
+        expect(h.guidance, isNull);
+        expect(h.backend.callCount, 0);
+      },
+    );
   });
 
   group('the rejoin', () {
