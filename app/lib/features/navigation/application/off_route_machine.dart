@@ -99,10 +99,6 @@ const double _targetPassedSlackM = 20;
 /// gap keeps growing.
 const double guidanceRepeatMeters = 300;
 
-/// Ends this near each other and the plan is a loop, so a point near its
-/// start is ahead of the rider rather than behind them.
-const double _loopEndsMeters = 60;
-
 /// How much short of the rider's own progress a point may sit and still count
 /// as ahead of them. Only rounding: the two distances are added up over
 /// different runs of the same line.
@@ -170,17 +166,10 @@ class OffRouteMachine {
   /// Creates a machine for [line], the plan the rider is being held to.
   OffRouteMachine({required List<LatLng> line})
     : _line = List<LatLng>.unmodifiable(line),
-      _cumulative = cumulativeDistances(line),
-      _loop =
-          line.length > 1 &&
-          haversineMeters(line.first, line.last) <= _loopEndsMeters;
+      _cumulative = cumulativeDistances(line);
 
   final List<LatLng> _line;
   final List<double> _cumulative;
-
-  /// Whether the plan comes back to where it started, in which case a point
-  /// near its start is ahead of the rider rather than behind them.
-  final bool _loop;
 
   OffRouteState _state = OffRouteState.onRoute;
 
@@ -363,36 +352,64 @@ class OffRouteMachine {
   ///
   /// "Ahead" is along-track progress, not straight-line distance: sending a
   /// rider back to a corner they already rode is the one thing a guide back
-  /// must never do. A plan that comes back to where it started is the
-  /// exception — there its start is ahead of them — so a loop is searched
-  /// whole.
+  /// must never do. The search is of the line itself, not only of its
+  /// vertices: on a long straight road the nearest point still ahead is
+  /// usually between two of them.
   OffRouteGuidance? _guidanceTo(
     LatLng position,
     double? headingDeg,
     double alongM,
   ) {
     if (_line.isEmpty) return null;
-    var bestIndex = -1;
+    final floorM = alongM - _aheadSlackM;
+    LatLng? bestTarget;
+    var bestAlongM = 0.0;
     var bestDistance = double.infinity;
-    for (var i = 0; i < _line.length; i++) {
-      if (!_loop && _cumulative[i] < alongM - _aheadSlackM) continue;
-      final distance = haversineMeters(position, _line[i]);
+    for (var i = 0; i < _line.length - 1; i++) {
+      final startM = _cumulative[i];
+      final endM = _cumulative[i + 1];
+      if (endM < floorM) continue;
+      final a = _line[i];
+      final b = _line[i + 1];
+      // The same flat-earth segment maths as projectOnLine, with the part of
+      // the segment already ridden cut off at the progress floor.
+      final kx = math.cos(a.lat * math.pi / 180);
+      final abx = (b.lon - a.lon) * kx;
+      final aby = b.lat - a.lat;
+      final apx = (position.lon - a.lon) * kx;
+      final apy = position.lat - a.lat;
+      final lengthSquared = abx * abx + aby * aby;
+      final nearestT = lengthSquared == 0
+          ? 0.0
+          : ((apx * abx + apy * aby) / lengthSquared).clamp(0.0, 1.0);
+      final spanM = endM - startM;
+      final floorT = spanM == 0
+          ? 0.0
+          : ((floorM - startM) / spanM).clamp(0.0, 1.0);
+      final t = math.max(nearestT, floorT);
+      final target = LatLng(
+        a.lat + (b.lat - a.lat) * t,
+        a.lon + (b.lon - a.lon) * t,
+      );
+      final distance = haversineMeters(position, target);
       if (distance < bestDistance) {
         bestDistance = distance;
-        bestIndex = i;
+        bestTarget = target;
+        bestAlongM = startM + spanM * t;
       }
     }
     // Past the end of the plan: the end itself is the only point left.
-    if (bestIndex < 0) {
-      bestIndex = _line.length - 1;
-      bestDistance = haversineMeters(position, _line[bestIndex]);
+    final target = bestTarget ?? _line.last;
+    if (bestTarget == null) {
+      bestDistance = haversineMeters(position, target);
+      bestAlongM = _cumulative.last;
     }
     return OffRouteGuidance(
-      target: _line[bestIndex],
+      target: target,
       distanceM: bestDistance,
-      alongM: _cumulative[bestIndex],
+      alongM: bestAlongM,
       direction: relativeDirection(
-        bearingDegrees(position, _line[bestIndex]),
+        bearingDegrees(position, target),
         headingDeg,
       ),
     );

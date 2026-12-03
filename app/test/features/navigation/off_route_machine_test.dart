@@ -359,6 +359,90 @@ void main() {
       expect(guidance.distanceM, closeTo(120, 2));
     });
 
+    test('a long sparse segment is the way back, not its vertices', () {
+      final machine = OffRouteMachine(line: <LatLng>[_at(0), _at(400)]);
+      for (var i = 0; i < 2; i++) {
+        _fix(
+          machine,
+          _at(190, asideM: 120),
+          distanceFromRouteM: 120,
+          alongM: 0,
+          at: Duration(seconds: i),
+        );
+      }
+
+      final decision = _fix(
+        machine,
+        _at(190, asideM: 45),
+        distanceFromRouteM: 45,
+        alongM: 0,
+        at: const Duration(seconds: 2),
+      );
+
+      final guidance = decision.guidance!;
+      expect(guidance.alongM, closeTo(190, 2));
+      expect(guidance.distanceM, closeTo(45, 2));
+      expect(haversineMeters(guidance.target, _at(190)), lessThan(2));
+      expect(guidance.direction, RelativeDirection.left);
+    });
+
+    test(
+      'past the middle of a sparse segment the nearest point is ahead too',
+      () {
+        final machine = OffRouteMachine(line: <LatLng>[_at(0), _at(400)]);
+        for (var i = 0; i < 2; i++) {
+          _fix(
+            machine,
+            _at(250, asideM: 120),
+            distanceFromRouteM: 120,
+            alongM: 200,
+            at: Duration(seconds: i),
+          );
+        }
+
+        final decision = _fix(
+          machine,
+          _at(250, asideM: 45),
+          distanceFromRouteM: 45,
+          alongM: 200,
+          at: const Duration(seconds: 2),
+        );
+
+        final guidance = decision.guidance!;
+        expect(guidance.alongM, closeTo(250, 2));
+        expect(guidance.distanceM, closeTo(45, 2));
+        expect(haversineMeters(guidance.target, _at(250)), lessThan(2));
+      },
+    );
+
+    test(
+      'the progress floor inside a long segment starts the search there',
+      () {
+        final machine = OffRouteMachine(line: <LatLng>[_at(0), _at(400)]);
+        for (var i = 0; i < 2; i++) {
+          _fix(
+            machine,
+            _at(100, asideM: 120),
+            distanceFromRouteM: 120,
+            alongM: 200,
+            at: Duration(seconds: i),
+          );
+        }
+
+        final decision = _fix(
+          machine,
+          _at(100, asideM: 45),
+          distanceFromRouteM: 45,
+          alongM: 200,
+          at: const Duration(seconds: 2),
+        );
+
+        final guidance = decision.guidance!;
+        expect(guidance.alongM, closeTo(198, 2), reason: '2 m of slack');
+        expect(haversineMeters(guidance.target, _at(198)), lessThan(2));
+      },
+    );
+
     test('a point already ridden is never the way back', () {
       final machine = guidingAt();
 
@@ -372,36 +456,81 @@ void main() {
         at: const Duration(seconds: 2),
       );
 
-      expect(decision.guidance!.alongM, greaterThanOrEqualTo(500));
+      expect(
+        decision.guidance!.alongM,
+        greaterThanOrEqualTo(498),
+        reason: 'the two metres of slack are rounding, not a way back',
+      );
     });
 
-    test('a loop may send the rider back to where it started', () {
-      // Out and back: the last point is the first one again.
+    test(
+      'an out-and-back aims at the pass still ahead, not the one ridden',
+      () {
+        // Out and back: the last point is the first one again.
+        final line = <LatLng>[
+          for (var i = 0; i <= 10; i++) _at(i * 100.0),
+          for (var i = 9; i >= 0; i--) _at(i * 100.0),
+        ];
+        final machine = OffRouteMachine(line: line);
+        for (var i = 0; i < 2; i++) {
+          _fix(
+            machine,
+            _at(50, asideM: 120),
+            distanceFromRouteM: 120,
+            alongM: 1500,
+            at: Duration(seconds: i),
+          );
+        }
+
+        final decision = _fix(
+          machine,
+          _at(50, asideM: 120),
+          distanceFromRouteM: 120,
+          alongM: 1500,
+          at: const Duration(seconds: 2),
+        );
+
+        // At 1500 m the rider is on the way back at the 500 m mark. The same
+        // street 50 m out is still ahead of them on the return pass, 1950 m
+        // along the plan; the outbound pass there is already ridden.
+        expect(decision.guidance!.alongM, closeTo(1950, 2));
+        expect(decision.guidance!.distanceM, closeTo(120, 2));
+      },
+    );
+
+    test('a loop is aimed at its finish, not at the start already ridden', () {
+      final start = _at(0);
       final line = <LatLng>[
-        for (var i = 0; i <= 10; i++) _at(i * 100.0),
-        for (var i = 9; i >= 0; i--) _at(i * 100.0),
+        start,
+        _at(0, asideM: 500),
+        _at(500, asideM: 500),
+        _at(500),
+        start,
       ];
       final machine = OffRouteMachine(line: line);
       for (var i = 0; i < 2; i++) {
         _fix(
           machine,
-          _at(50, asideM: 120),
+          _at(10, asideM: -45),
           distanceFromRouteM: 120,
-          alongM: 1500,
+          alongM: 500,
           at: Duration(seconds: i),
         );
       }
 
       final decision = _fix(
         machine,
-        _at(50, asideM: 120),
-        distanceFromRouteM: 120,
-        alongM: 1500,
+        _at(10, asideM: -45),
+        distanceFromRouteM: 45,
+        alongM: 500,
         at: const Duration(seconds: 2),
       );
 
-      // On a loop the start is ahead, so the nearest point wins outright.
-      expect(decision.guidance!.alongM, lessThan(1500));
+      // Ten metres before the start is also ten metres before the finish:
+      // the last leg reaches it 1990 m along the loop, while the start at
+      // 0 m is already ridden.
+      expect(decision.guidance!.alongM, closeTo(1990, 2));
+      expect(decision.guidance!.distanceM, closeTo(45, 2));
     });
 
     test('the direction is the bearing to it minus the rider\'s heading', () {
