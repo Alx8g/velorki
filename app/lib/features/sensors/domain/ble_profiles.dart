@@ -70,6 +70,34 @@ const String prefsWheelCircumferenceMm = 'sensors.ble.wheelMm';
 /// no longer has.
 const Duration wheelStaleAfter = Duration(seconds: 3);
 
+/// How long a crank may report no new revolution before it counts as coasting.
+///
+/// Five seconds is one full pedal turn at 12 rpm, which makes 12 rpm the
+/// slowest steady cadence the tracker can promise not to mistake for a coast.
+/// Anyone going slower can briefly read as zero between turns, which is close
+/// enough to the truth at that cadence and keeps a rider who really has
+/// stopped from pedalling on in the figures for longer than that.
+const Duration crankStaleAfter = Duration(seconds: 5);
+
+/// How often a coasting crank repeats its zero while the sensor keeps the
+/// unchanged counters coming.
+///
+/// The first zero is reported as soon as [crankStaleAfter] has passed; the
+/// repeats only keep that zero inside the ten second sensor freshness window.
+/// Reporting at packet rate would churn the hub without telling it anything
+/// new.
+const Duration coastingCadenceRepeatAfter = Duration(seconds: 4);
+
+/// How long the crank may stand still before its next event time can no
+/// longer be differenced against the last one.
+///
+/// The sensor's event clock is sixteen bits and wraps every 64 s. Once a
+/// coast has lasted most of that, a short modular difference may really be a
+/// whole wrap plus that difference, so the first moving packet is only a new
+/// baseline. Sixty seconds leaves a little room for a packet delayed on the
+/// air or in the phone before the wrap makes the arithmetic ambiguous.
+const Duration crankEventClockAmbiguityAfter = Duration(seconds: 60);
+
 /// One beat count out of a Heart Rate Measurement notification.
 ///
 /// Flags bit 0 chooses the width of the value; the energy expended and the
@@ -251,7 +279,8 @@ CyclingPowerMeasurement? parseCyclingPowerMeasurement(List<int> data) {
 ///
 /// Either half may be `null`: a wheel-only sensor never reports a cadence, a
 /// crank-only one never a speed, and a counter that has not moved since the
-/// last packet reports nothing at all.
+/// last packet reports nothing until it has stood still long enough to be a
+/// zero.
 @immutable
 class CscUpdate {
   /// Creates an update.
@@ -280,6 +309,81 @@ class CscUpdate {
   String toString() => 'CscUpdate(speed: $speedMps, cadence: $cadenceRpm)';
 }
 
+/// Turns one sensor's cumulative crank counters into cadence.
+///
+/// The counters themselves wrap and are differenced in their own width, the
+/// same as everywhere else in the profiles. When the event time stops moving
+/// the sensor is still speaking — it is saying the crank has not turned — so
+/// after [crankStaleAfter] that becomes zero. The zero is then repeated every
+/// [coastingCadenceRepeatAfter], rather than at packet rate, which keeps it
+/// fresh through a long descent without churning the hub: freewheeling is
+/// itself a cadence, and the ride average needs it.
+///
+/// The first turn after a coast is only a baseline. Its event time carries
+/// the whole coast in it, and once the coast is long enough for the sensor's
+/// 64 s event clock to have wrapped that arithmetic is not even a slow
+/// cadence, it is a meaningless one. The turn after it is the first one that
+/// says how fast the rider is pedalling again.
+class _CrankTracker {
+  int? _revolutions;
+  int? _eventTime;
+
+  /// When the crank event time last moved, for [crankStaleAfter] and for the
+  /// event clock's wrap.
+  DateTime? _movedAt;
+
+  /// Whether a coasting zero has been reported for this standstill.
+  bool _coasting = false;
+
+  /// When the coasting zero was last reported, for its repeat throttle.
+  DateTime? _zeroAt;
+
+  /// Feeds one pair of counters in. [at] is when the packet carrying them
+  /// arrived.
+  double? add(int revolutions, int eventTime, {required DateTime at}) {
+    final previousRevolutions = _revolutions;
+    final previousEventTime = _eventTime;
+    _revolutions = revolutions;
+    _eventTime = eventTime;
+
+    if (previousRevolutions == null || previousEventTime == null) {
+      _movedAt = at;
+      return null;
+    }
+
+    final since = _movedAt;
+    final wallGap = since == null ? Duration.zero : at.difference(since);
+    final moved =
+        eventTime != previousEventTime || revolutions != previousRevolutions;
+    if (!moved) {
+      if (since == null || wallGap < crankStaleAfter) return null;
+      final zeroAt = _zeroAt;
+      if (!_coasting ||
+          zeroAt == null ||
+          at.difference(zeroAt) >= coastingCadenceRepeatAfter) {
+        _coasting = true;
+        _zeroAt = at;
+        return 0;
+      }
+      return null;
+    }
+
+    _movedAt = at;
+    if (_coasting || wallGap >= crankEventClockAmbiguityAfter) {
+      _coasting = false;
+      _zeroAt = null;
+      return null;
+    }
+    _coasting = false;
+    return _rpm(
+      revolutions: revolutions,
+      previousRevolutions: previousRevolutions,
+      eventTime: eventTime,
+      previousEventTime: previousEventTime,
+    );
+  }
+}
+
 /// Turns a stream of CSC notifications from one sensor into speeds and
 /// cadences.
 ///
@@ -290,15 +394,15 @@ class CscUpdate {
 /// the wheel revolutions are uint32 and the crank revolutions uint16.
 ///
 /// A packet whose event time has not moved carries no new revolution, so it
-/// yields nothing — except for the wheel, which has to be told apart from a
-/// wheel that has stopped: after [wheelStaleAfter] without a new event the
-/// speed is reported as zero once, and then the sensor is left to fall silent
-/// on its own.
+/// yields nothing until [wheelStaleAfter] or [crankStaleAfter] has passed.
+/// Then a stopped wheel is reported as zero once and left to fall silent,
+/// while a coasting crank repeats its zero often enough to keep it fresh for
+/// as long as the sensor keeps the unchanged counters coming: freewheeling is
+/// itself a cadence.
 class CscTracker {
   int? _wheelRevolutions;
   int? _wheelEventTime;
-  int? _crankRevolutions;
-  int? _crankEventTime;
+  final _CrankTracker _crank = _CrankTracker();
 
   /// When the wheel event time last moved, for [wheelStaleAfter].
   DateTime? _wheelMovedAt;
@@ -306,9 +410,9 @@ class CscTracker {
   /// Whether the zero of a standing wheel has already been reported.
   bool _wheelStopped = false;
 
-  /// Feeds one notification in. [at] is when it arrived, and only the stopped
-  /// wheel is judged against it; everything else is derived from the sensor's
-  /// own clock.
+  /// Feeds one notification in. [at] is when it arrived, and only a stopped
+  /// wheel or coasting crank is judged against it; everything else is derived
+  /// from the sensor's own clock.
   ///
   /// Returns `null` when the packet was unreadable or held nothing new.
   CscUpdate? add(
@@ -324,7 +428,7 @@ class CscTracker {
         at: at,
         circumferenceM: wheelCircumferenceM,
       ),
-      cadenceRpm: _cadence(measurement),
+      cadenceRpm: _cadence(measurement, at: at),
     );
     return update.isEmpty ? null : update;
   }
@@ -361,22 +465,11 @@ class CscTracker {
     return turns * circumferenceM / seconds;
   }
 
-  double? _cadence(CscMeasurement measurement) {
+  double? _cadence(CscMeasurement measurement, {required DateTime at}) {
     final revolutions = measurement.crankRevolutions;
     final eventTime = measurement.crankEventTime;
     if (revolutions == null || eventTime == null) return null;
-    final previousRevolutions = _crankRevolutions;
-    final previousEventTime = _crankEventTime;
-    _crankRevolutions = revolutions;
-    _crankEventTime = eventTime;
-    if (previousRevolutions == null || previousEventTime == null) return null;
-    if (eventTime == previousEventTime) return null;
-    return _rpm(
-      revolutions: revolutions,
-      previousRevolutions: previousRevolutions,
-      eventTime: eventTime,
-      previousEventTime: previousEventTime,
-    );
+    return _crank.add(revolutions, eventTime, at: at);
   }
 }
 
@@ -415,35 +508,28 @@ class CyclingPowerUpdate {
 /// crank counters, the same arithmetic [CscTracker] does, which is why a power
 /// meter that keeps them makes a separate cadence sensor pointless.
 class CyclingPowerTracker {
-  int? _crankRevolutions;
-  int? _crankEventTime;
+  final _CrankTracker _crank = _CrankTracker();
 
-  /// Feeds one notification in. Returns `null` for an unreadable packet.
-  CyclingPowerUpdate? add(List<int> data) {
+  /// Feeds one notification in. [at] is when it arrived, and only a coasting
+  /// crank is judged against it; the watts need no such judgement. Returns
+  /// `null` for an unreadable packet.
+  CyclingPowerUpdate? add(List<int> data, {required DateTime at}) {
     final measurement = parseCyclingPowerMeasurement(data);
     if (measurement == null) return null;
     return CyclingPowerUpdate(
       powerW: measurement.powerW,
-      cadenceRpm: _cadence(measurement),
+      cadenceRpm: _cadence(measurement, at: at),
     );
   }
 
-  double? _cadence(CyclingPowerMeasurement measurement) {
+  double? _cadence(
+    CyclingPowerMeasurement measurement, {
+    required DateTime at,
+  }) {
     final revolutions = measurement.crankRevolutions;
     final eventTime = measurement.crankEventTime;
     if (revolutions == null || eventTime == null) return null;
-    final previousRevolutions = _crankRevolutions;
-    final previousEventTime = _crankEventTime;
-    _crankRevolutions = revolutions;
-    _crankEventTime = eventTime;
-    if (previousRevolutions == null || previousEventTime == null) return null;
-    if (eventTime == previousEventTime) return null;
-    return _rpm(
-      revolutions: revolutions,
-      previousRevolutions: previousRevolutions,
-      eventTime: eventTime,
-      previousEventTime: previousEventTime,
-    );
+    return _crank.add(revolutions, eventTime, at: at);
   }
 }
 

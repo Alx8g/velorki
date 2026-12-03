@@ -220,7 +220,7 @@ class BleSensorSource implements SensorSource {
   }
 
   void _onPower(List<int> data) {
-    final update = _power.add(data);
+    final update = _power.add(data, at: _clock());
     if (update == null) return;
     // Zero watts is a true reading — the rider is coasting — but the signed
     // field also goes negative while a meter zeroes itself or is turned

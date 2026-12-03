@@ -288,10 +288,11 @@ const Duration coveredSheetDuration = Duration(milliseconds: 250);
 /// docked stays docked, at rest stays at rest, pulled open stays as far
 /// open; see [mapSheetExtent].
 ///
-/// With [collapseWhenCovered], upright, the sheet goes down to
-/// [coveredExtent] while a modal sheet is open over the tab (counted by
-/// [coveringSheetsProvider]), so it does not peek out behind it, and comes
-/// back to exactly where it was once the last one has closed.
+/// With [collapseWhenCovered] the sheet goes down to [coveredExtent] while a
+/// sheet is open over the tab (counted by [coveringSheetsProvider], and
+/// sideways by [sidewaysCoveringSheetsProvider]), so it does not peek out
+/// behind it, and comes back to exactly where it was once the last one has
+/// closed.
 class AdaptiveDockingSheet extends ConsumerStatefulWidget {
   /// Creates the sheet.
   const AdaptiveDockingSheet({
@@ -428,12 +429,29 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
         oldWidget.sheetKey != widget.sheetKey) {
       _stops = null;
       _beforeCover = null;
+      _clearRaiseTarget();
     }
   }
 
   /// Where the sheet was before a modal sheet covered the tab, among the
   /// stops it had then; `null` while it has not been lowered for one.
   (double, SheetStops)? _beforeCover;
+
+  /// Where a rise after a cover is headed, among the stops it was mapped
+  /// to, while that rise can still be in flight. A covering sheet opening
+  /// straight onto the last one's handover arrives while the sheet is still
+  /// low: its place to come back to is this target, not where it is then.
+  (double, SheetStops)? _raiseTarget;
+
+  /// Forgets a rise target whose animation never finished: a cancelled
+  /// sheet animation does not answer its future.
+  Timer? _raiseSettled;
+
+  void _clearRaiseTarget() {
+    _raiseSettled?.cancel();
+    _raiseSettled = null;
+    _raiseTarget = null;
+  }
 
   /// Fingers on the sheet right now.
   int _pointers = 0;
@@ -491,14 +509,23 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
   @override
   void dispose() {
     _settle?.cancel();
+    _raiseSettled?.cancel();
     super.dispose();
   }
 
-  void _onCovering(int? previous, int next) {
-    final before = previous ?? 0;
-    if (before == 0 && next > 0) {
+  /// Whether a sheet over the tab covers this one: any upright, only one
+  /// that comes out over it sideways ([sidewaysCoveringSheetsProvider]).
+  bool _covered = false;
+
+  void _onCovering() {
+    final covered = ShellLayout.of(context).sideRail
+        ? ref.read(sidewaysCoveringSheetsProvider) > 0
+        : ref.read(coveringSheetsProvider) > 0;
+    if (covered == _covered) return;
+    _covered = covered;
+    if (covered) {
       _lower();
-    } else if (before > 0 && next == 0) {
+    } else {
       _raise();
     }
   }
@@ -512,18 +539,27 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
         !widget.collapseWhenCovered ||
         !controller.isAttached ||
         stops == null ||
-        _beforeCover != null ||
-        ShellLayout.of(context).sideRail) {
+        _beforeCover != null) {
       return;
     }
     const near = 0.005;
     final target = widget.coveredExtent ?? widget.collapsedExtent;
     final size = controller.size;
-    final back = widget.coveredReturnExtent?.call() ?? size;
-    // Down already, and to stay there.
-    if (size <= target + near && back <= target + near) return;
-    _beforeCover = (back, stops);
-    if (size > target + near) _move(target);
+    final raising = _raiseTarget;
+    final back = raising?.$1 ?? widget.coveredReturnExtent?.call() ?? size;
+    final backStops = raising?.$2 ?? stops;
+    // Down already, and to stay there. A rise in flight only starts there,
+    // though: it has to be cut short, not mistaken for the sheet's place.
+    if (raising == null && size <= target + near && back <= target + near) {
+      return;
+    }
+    _beforeCover = (back, backStops);
+    if (raising != null) {
+      _clearRaiseTarget();
+      _move(target, cancelOngoing: true);
+    } else if (size > target + near) {
+      _move(target);
+    }
   }
 
   /// The last modal sheet has closed: the sheet comes back to where it
@@ -534,12 +570,24 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
     _beforeCover = null;
     if (before == null || !mounted || !widget.controller.isAttached) return;
     final (extent, stops) = before;
-    _move(mapSheetExtent(extent, from: stops, to: _stops ?? stops));
+    final to = _stops ?? stops;
+    final target = mapSheetExtent(extent, from: stops, to: to);
+    final controller = widget.controller;
+    if (!MediaQuery.disableAnimationsOf(context) &&
+        (controller.size - target).abs() >= 0.001) {
+      _raiseTarget = (target, to);
+      _raiseSettled?.cancel();
+      _raiseSettled = Timer(coveredSheetDuration, () {
+        _raiseSettled = null;
+        _raiseTarget = null;
+      });
+    }
+    _move(target);
   }
 
-  void _move(double extent) {
+  void _move(double extent, {bool cancelOngoing = false}) {
     final controller = widget.controller;
-    if ((controller.size - extent).abs() < 0.001) return;
+    if (!cancelOngoing && (controller.size - extent).abs() < 0.001) return;
     if (MediaQuery.disableAnimationsOf(context)) {
       controller.jumpTo(extent);
     } else {
@@ -555,7 +603,9 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen(coveringSheetsProvider, _onCovering);
+    ref
+      ..listen(coveringSheetsProvider, (_, _) => _onCovering())
+      ..listen(sidewaysCoveringSheetsProvider, (_, _) => _onCovering());
     final layout = ShellLayout.of(context);
     final turns = shellQuarterTurns(layout);
     final screen = MediaQuery.sizeOf(context);
@@ -647,6 +697,11 @@ class _AdaptiveDockingSheetState extends ConsumerState<AdaptiveDockingSheet> {
         onPointerCancel: (_) => _lift(),
         child: NotificationListener<DraggableScrollableNotification>(
           onNotification: (_) {
+            final raising = _raiseTarget;
+            if (raising != null &&
+                (widget.controller.size - raising.$1).abs() < 0.001) {
+              _clearRaiseTarget();
+            }
             _armSettle();
             return false;
           },

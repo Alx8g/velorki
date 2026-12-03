@@ -4,11 +4,31 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:velorki/features/sensors/data/ble_sensor_source.dart';
 import 'package:velorki/features/sensors/data/paired_sensors.dart';
+import 'package:velorki/features/sensors/domain/ble_profiles.dart';
 import 'package:velorki/features/sensors/domain/sensor_reading.dart';
 import 'package:velorki/features/sensors/domain/sensor_source.dart';
 import 'package:velorki/features/sensors/testing/fake_ble_gateway.dart';
 
 const String _deviceId = 'aa:bb:cc';
+
+/// One crank turn at 90 rpm, in the sensor's 1/1024 s ticks.
+const int _turn90 = 683;
+
+List<int> _le16(int value) => <int>[value & 0xFF, (value >> 8) & 0xFF];
+
+List<int> _crankPacket(int revolutions, int eventTime) => <int>[
+  0x02,
+  ..._le16(revolutions),
+  ..._le16(eventTime),
+];
+
+List<int> _powerCrankPacket(int powerW, int revolutions, int eventTime) =>
+    <int>[
+      ..._le16(0x20),
+      ..._le16(powerW),
+      ..._le16(revolutions),
+      ..._le16(eventTime),
+    ];
 
 PairedSensor _paired(Set<SensorKind> kinds) =>
     PairedSensor(id: _deviceId, name: 'Strap', kinds: kinds);
@@ -125,6 +145,147 @@ void main() {
     );
     final cadence = readings.where((r) => r.kind == SensorKind.cadence).single;
     expect(cadence.value, closeTo(90, 0.5));
+    await ble.dispose();
+  });
+
+  test('a coasting speed and cadence crank reports zero', () async {
+    gateway.devices.add(FakeBleDevice.cadence(id: _deviceId));
+    final ble = source(
+      _paired(<SensorKind>{SensorKind.speed, SensorKind.cadence}),
+    );
+    final readings = <SensorReading>[];
+    ble.readings.listen(readings.add);
+    await ble.start();
+
+    void notify(List<int> packet) => gateway.notify(
+      _deviceId,
+      cyclingSpeedCadenceServiceUuid,
+      cscMeasurementUuid,
+      packet,
+    );
+
+    notify(_crankPacket(40, 0));
+    await pumpEventQueue();
+    now = now.add(const Duration(seconds: 1));
+    notify(_crankPacket(41, _turn90));
+    await pumpEventQueue();
+
+    var cadences = readings
+        .where((reading) => reading.kind == SensorKind.cadence)
+        .map((reading) => reading.value)
+        .toList();
+    expect(cadences, hasLength(1));
+    expect(cadences.single, closeTo(90, 0.5));
+
+    // Four seconds with the same crank event time is not a coast yet.
+    for (var second = 2; second <= 5; second++) {
+      now = now.add(const Duration(seconds: 1));
+      notify(_crankPacket(41, _turn90));
+      await pumpEventQueue();
+      expect(
+        readings.where((reading) => reading.kind == SensorKind.cadence),
+        hasLength(1),
+        reason: 'second $second',
+      );
+    }
+
+    now = now.add(const Duration(seconds: 1));
+    notify(_crankPacket(41, _turn90));
+    await pumpEventQueue();
+
+    cadences = readings
+        .where((reading) => reading.kind == SensorKind.cadence)
+        .map((reading) => reading.value)
+        .toList();
+    expect(cadences, hasLength(2));
+    expect(cadences.last, 0);
+
+    // The coasting zero is repeated only often enough to stay fresh, not at
+    // the sensor's packet rate.
+    for (var repeat = 0; repeat < 3; repeat++) {
+      now = now.add(const Duration(seconds: 1));
+      notify(_crankPacket(41, _turn90));
+      await pumpEventQueue();
+    }
+    expect(
+      readings.where((reading) => reading.kind == SensorKind.cadence),
+      hasLength(2),
+    );
+    now = now.add(const Duration(seconds: 1));
+    notify(_crankPacket(41, _turn90));
+    await pumpEventQueue();
+    cadences = readings
+        .where((reading) => reading.kind == SensorKind.cadence)
+        .map((reading) => reading.value)
+        .toList();
+    expect(cadences, hasLength(3));
+    expect(cadences.last, 0);
+    await ble.dispose();
+  });
+
+  test('a coasting power-meter crank reports zero cadence', () async {
+    gateway.devices.add(FakeBleDevice.power(id: _deviceId));
+    final ble = source(
+      _paired(<SensorKind>{SensorKind.power, SensorKind.cadence}),
+    );
+    final readings = <SensorReading>[];
+    ble.readings.listen(readings.add);
+    await ble.start();
+
+    void notify(List<int> packet) => gateway.notify(
+      _deviceId,
+      cyclingPowerServiceUuid,
+      cyclingPowerMeasurementUuid,
+      packet,
+    );
+
+    notify(_powerCrankPacket(210, 12, 0));
+    await pumpEventQueue();
+    now = now.add(const Duration(seconds: 1));
+    notify(_powerCrankPacket(215, 13, _turn90));
+    await pumpEventQueue();
+
+    // Four unchanged seconds are not yet a coast; the fifth is.
+    for (var duplicate = 0; duplicate < 4; duplicate++) {
+      now = now.add(const Duration(seconds: 1));
+      notify(_powerCrankPacket(0, 13, _turn90));
+      await pumpEventQueue();
+    }
+    expect(
+      readings.where((reading) => reading.kind == SensorKind.cadence),
+      hasLength(1),
+    );
+    now = now.add(const Duration(seconds: 1));
+    notify(_powerCrankPacket(0, 13, _turn90));
+    await pumpEventQueue();
+
+    var cadences = readings
+        .where((reading) => reading.kind == SensorKind.cadence)
+        .map((reading) => reading.value)
+        .toList();
+    expect(cadences, hasLength(2));
+    expect(cadences.first, closeTo(90, 0.5));
+    expect(cadences.last, 0);
+
+    // The coasting zero is repeated only often enough to stay fresh.
+    for (var repeat = 0; repeat < 3; repeat++) {
+      now = now.add(const Duration(seconds: 1));
+      notify(_powerCrankPacket(0, 13, _turn90));
+      await pumpEventQueue();
+    }
+    expect(
+      readings.where((reading) => reading.kind == SensorKind.cadence),
+      hasLength(2),
+    );
+    now = now.add(const Duration(seconds: 1));
+    notify(_powerCrankPacket(0, 13, _turn90));
+    await pumpEventQueue();
+    cadences = readings
+        .where((reading) => reading.kind == SensorKind.cadence)
+        .map((reading) => reading.value)
+        .toList();
+    expect(cadences, hasLength(3));
+    expect(cadences.last, 0);
     await ble.dispose();
   });
 

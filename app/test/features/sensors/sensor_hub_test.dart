@@ -57,8 +57,14 @@ class FakeSensorSource implements SensorSource {
 
 void main() {
   late ProviderContainer container;
+  late DateTime now;
 
-  setUp(() => container = ProviderContainer());
+  setUp(() {
+    now = _at(0);
+    container = ProviderContainer(
+      overrides: [sensorClockProvider.overrideWithValue(() => now)],
+    );
+  });
   tearDown(() => container.dispose());
 
   SensorHub hub() => container.read(sensorHubProvider.notifier);
@@ -255,7 +261,8 @@ void main() {
     hub().register(strap);
 
     await strap.report(SensorKind.heartRate, 142, _at(0));
-    hub().refresh(_at(30));
+    now = _at(30);
+    hub().refresh();
 
     expect(snapshot().heartRateBpm, isNull);
     expect(snapshot().liveSourceIds, isEmpty);

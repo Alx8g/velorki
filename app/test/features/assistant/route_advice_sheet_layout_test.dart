@@ -28,6 +28,7 @@ import 'package:velorki/features/search/presentation/search_field.dart';
 import 'package:velorki/features/shared/presentation/docking_sheet.dart';
 import 'package:velorki/features/shared/presentation/floating_bar.dart';
 import 'package:velorki/features/shared/presentation/stat_tile.dart';
+import 'package:velorki/features/subscription/data/subscription_service.dart';
 import 'package:velorki_api/velorki_api.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
@@ -36,6 +37,7 @@ import '../integrations/support/fakes.dart';
 import '../planner/support/fakes.dart' show TestMapController;
 import '../planner/support/pump.dart' show TestMapView;
 import '../recording/support/pump.dart';
+import '../subscription/support/fake_subscription_service.dart';
 import 'support/fakes.dart';
 
 const LatLng _start = LatLng(48, 11);
@@ -107,8 +109,9 @@ Finder _inSheet(Finder finder) =>
 
 Finder get _surface => find.byKey(assistantSheetSurfaceKey);
 
-/// What the floating bar covers at the screen's bottom upright.
-const double _barInset = 21 + floatingBarBottomGap + floatingBarHeight;
+/// The home indicator's safe area at the screen's bottom upright: all that
+/// lies under the AI's card's end, which is over the floating bar.
+const double _homeIndicator = 21;
 
 /// Whether [target] is a render object under [ancestor].
 bool _inside(HitTestTarget target, RenderObject ancestor) {
@@ -232,13 +235,26 @@ void main() {
     expect(sheet.top, closeTo(card.top, 1));
     expect(sheet.bottom, closeTo(_upright.height, 1));
 
-    // At rest the field and Ask under it are in view, above the floating
-    // bar, which lies over the card's end as over the planner's card.
+    // At rest the field and Ask under it are in view, above the home
+    // indicator: the card lies over the floating bar, which takes no touch
+    // under it.
     final button = tester.getRect(
       _inSheet(find.widgetWithText(FilledButton, l10n.assistantSend)),
     );
     expect(button.top, greaterThan(sheet.top));
-    expect(button.bottom, lessThanOrEqualTo(_upright.height - _barInset));
+    expect(button.bottom, lessThanOrEqualTo(_upright.height - _homeIndicator));
+    final bar = tester.getRect(find.byType(FloatingBarShell));
+    final barBox = tester.renderObject(find.byType(FloatingBarShell));
+    final surfaceBox = tester.renderObject(_surface);
+    final path = tester.hitTestOnBinding(bar.center).path;
+    expect(
+      path.any((e) => e.target == surfaceBox || _inside(e.target, surfaceBox)),
+      isTrue,
+    );
+    expect(
+      path.any((e) => e.target == barBox || _inside(e.target, barBox)),
+      isFalse,
+    );
 
     await _ask(tester, l10n.assistantRouteExampleCoffee);
     expect(tester.takeException(), isNull);
@@ -319,7 +335,7 @@ void main() {
 
   testWidgets('on a short screen a route takes the planner\'s card up to '
       'its grown resting height there and then, gliding, and the AI\'s card '
-      'coming and going leaves it there', (tester) async {
+      'coming and going brings it back there', (tester) async {
     await seApp(tester);
     final before = restingSize(tester);
     final start = planCard(tester).top;
@@ -349,7 +365,6 @@ void main() {
     );
 
     await _open(tester);
-    expect(planCard(tester), atRest);
     await _dismiss(tester);
     expect(planCard(tester), atRest);
   });
@@ -469,11 +484,11 @@ void main() {
       tester.getRect(_surface).top,
       closeTo(_upright.height * (1 - sheetMaxExtent), 0.5),
     );
-    // The end of the content clears the floating bar.
+    // The end of the content clears the home indicator.
     await tester.drag(content(), const Offset(0, -2000));
     await tester.pumpAndSettle();
     final last = tester.getRect(_inSheet(find.byType(ActionChip)).last);
-    expect(last.bottom, lessThanOrEqualTo(_upright.height - _barInset));
+    expect(last.bottom, lessThanOrEqualTo(_upright.height - _homeIndicator));
   });
 
   testWidgets('sideways, a drag on the content scrolls it and leaves the '
@@ -541,7 +556,7 @@ void main() {
       expect(ask().top - field().bottom, inInclusiveRange(0, 16));
       expect(ask().bottom, lessThanOrEqualTo(viewport.bottom));
       if (!sideways) {
-        expect(ask().bottom, lessThanOrEqualTo(size.height - _barInset));
+        expect(ask().bottom, lessThanOrEqualTo(size.height - _homeIndicator));
       }
       // Nothing is pinned under the list: it reaches the card's end.
       expect(viewport.bottom, closeTo(tester.getRect(_surface).bottom, 1));
@@ -585,7 +600,7 @@ void main() {
       expect(field().bottom, lessThanOrEqualTo(viewport.bottom + 0.5));
       expect(ask().bottom, lessThanOrEqualTo(viewport.bottom + 0.5));
       if (!sideways) {
-        expect(ask().bottom, lessThanOrEqualTo(size.height - _barInset));
+        expect(ask().bottom, lessThanOrEqualTo(size.height - _homeIndicator));
       }
       expect(lines(), greaterThanOrEqualTo(2 * line - 1));
       expect(tester.takeException(), isNull);
@@ -734,8 +749,13 @@ void main() {
 
       await _open(tester);
       final sheet = tester.getRect(_surface);
-      // The planner's card is still there, under the AI's, as it was.
-      expect(tester.getRect(find.byType(DockingSheetShell)), card);
+      // The planner's card is down behind the AI's.
+      final lowered = tester.getRect(find.byType(DockingSheetShell));
+      if (side == null) {
+        expect(lowered.top, greaterThan(sheet.top));
+      } else {
+        expect(lowered.left, greaterThan(sheet.left));
+      }
       expect(find.byType(BottomSheet), findsNothing);
       // A point of the map clear of the card, the chrome and the column.
       final at = side == null
@@ -1016,10 +1036,10 @@ void main() {
   for (final side in <RailSide?>[null, RailSide.right, RailSide.left]) {
     final size = side == null ? _upright : _sideways;
     final name = side == null ? 'upright' : 'sideways, rail ${side.name}';
-    testWidgets('$name: the AI card slides in over the planner\'s card, '
-        'which stays where it is, takes the touches over it, and slides back '
-        'out; let go on its way down it goes on from there; the map stays '
-        'the map all the while', (tester) async {
+    testWidgets('$name: the AI card slides in as the planner\'s card goes '
+        'down out from behind it, takes the touches, and slides back out as '
+        'the planner\'s card comes back; let go on its way down it goes on '
+        'from there; the map stays the map all the while', (tester) async {
       if (side != null) _railOn(tester, side);
       await _app(tester, size);
       final view = tester.renderObject(find.byType(TestMapView));
@@ -1060,11 +1080,6 @@ void main() {
 
       void expectAiOnTop(String when) {
         final point = insideAi();
-        expect(
-          tester.getRect(planCard()).contains(point),
-          isTrue,
-          reason: '$when: the point is over the planner\'s card too',
-        );
         expect(hits(point, _surface), isTrue, reason: when);
         expect(hits(point, planCard()), isFalse, reason: when);
       }
@@ -1074,32 +1089,26 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
-      // Half way: the AI card on its way in over the planner's, which has
-      // not moved.
+      // Half way: the AI card on its way in, the planner's card on its way
+      // down.
       final aiMid = reach(tester.getRect(_surface));
       expect(aiMid, inExclusiveRange(1, plan - 1));
-      expect(tester.getRect(planCard()), planRect);
+      expect(reach(tester.getRect(planCard())), lessThan(plan - 1));
       expectAiOnTop('sliding in');
       expect(reachesMap(), isTrue);
       await tester.pumpAndSettle();
       final rest = reach(tester.getRect(_surface));
       expect(rest, closeTo(plan, 0.5));
-      expect(tester.getRect(planCard()), planRect);
+      // Down, and wholly behind the AI's card even at its lowest stop.
+      final lowered = reach(tester.getRect(planCard()));
+      expect(lowered, lessThan(rest / 2));
       expectAiOnTop('in');
 
-      // Back: out the way it came, the planner's card where it was all
-      // along, and its own again as soon as the AI's card goes.
+      // Back: out the way it came, the planner's card on its way back.
       await tester.binding.handlePopRoute();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
       expect(reach(tester.getRect(_surface)), inExclusiveRange(-60, rest - 1));
-      expect(tester.getRect(planCard()), planRect);
-      final uncovered = switch (side) {
-        null => Offset(size.width / 2, planRect.top + 30),
-        RailSide.right => Offset(planRect.left + 30, size.height / 2),
-        RailSide.left => Offset(planRect.right - 30, size.height / 2),
-      };
-      expect(hits(uncovered, planCard()), isTrue);
       expect(reachesMap(), isTrue);
       await tester.pumpAndSettle();
       expect(find.byType(AssistantSheet), findsNothing);
@@ -1149,8 +1158,11 @@ void main() {
     final name = side == null ? 'upright' : 'sideways';
     for (final at in ['rest', 'between', 'full']) {
       testWidgets('$name, the planner\'s card at $at: the AI card opens over '
-          'all of it, at one of its own stops, and closing leaves the '
-          'planner\'s card where it was', (tester) async {
+          'all of it, at one of its own stops, the planner\'s card goes down '
+          'behind it and stays behind it at the AI card\'s lowest stop, and '
+          'closing brings the planner\'s card back where it was', (
+        tester,
+      ) async {
         if (side != null) _railOn(tester, side);
         await _app(tester, size);
         // How far a box reaches out from the sheets' end of the screen.
@@ -1185,7 +1197,6 @@ void main() {
           ai,
           closeTo(at == 'rest' ? rest * length : sheetMaxExtent * length, 0.5),
         );
-        expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
         // Nothing of the planner's card is left to tap just beyond the AI
         // card's top edge: the map is there over a card at rest.
         final view = tester.renderObject(find.byType(TestMapView));
@@ -1204,11 +1215,132 @@ void main() {
           expect(path.any((e) => e.target == view), isTrue);
         }
 
+        // The AI card let down to its lowest stop: still no planner's card
+        // above it, however far that one was pulled up.
+        final aiSheet = tester.widget<DraggableScrollableSheet>(
+          find.descendant(
+            of: find.byType(AssistantSheet),
+            matching: find.byType(DraggableScrollableSheet),
+          ),
+        );
+        aiSheet.controller!.jumpTo(aiSheet.minChildSize);
+        await tester.pump();
+        final low = reach(tester.getRect(_surface));
+        expect(low, lessThan(ai - 1));
+        expect(
+          reach(tester.getRect(find.byType(DockingSheetShell))),
+          lessThan(low),
+          reason: 'the planner\'s card shows above the AI\'s',
+        );
+        aiSheet.controller!.jumpTo(aiSheet.snapSizes!.first);
+        await tester.pumpAndSettle();
+
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
         expect(find.byType(AssistantSheet), findsNothing);
         expect(tester.getRect(find.byType(DockingSheetShell)), planRect);
         expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  // Known to be without Plus the card is there to look around in: the
+  // field, Subscribe where Ask would be, and the examples, with the safe
+  // areas of two phones, a route on the map or none. After a loop search
+  // the card has the loop above the field too, which once put Ask under the
+  // bar on an iPhone 14: the card now lies over the bar. A screen as short as
+  // the SE's is left to a simulator: what fits there depends on how the
+  // text wraps, and the test font is wider than the real one.
+  for (final (name, size, top, bottom, ratio) in const [
+    ('iPhone 14', Size(390, 844), 47.0, 34.0, 3.0),
+    ('iPhone 17 Pro', Size(402, 874), 62.0, 21.0, 3.0),
+  ]) {
+    for (final withRoute in [false, true]) {
+      testWidgets('$name, without Plus, '
+          '${withRoute ? 'a route on the map' : 'no route'}: the card lies '
+          'over the bar, the field and Subscribe are in view at rest, and the '
+          'last example scrolls into view', (tester) async {
+        await tester.binding.setSurfaceSize(size);
+        tester.view.devicePixelRatio = ratio;
+        tester.view.physicalSize = size * ratio;
+        tester.view.viewPadding = FakeViewPadding(
+          top: top * ratio,
+          bottom: bottom * ratio,
+        );
+        tester.view.padding = tester.view.viewPadding;
+        addTearDown(() {
+          tester.view
+            ..resetPhysicalSize()
+            ..resetDevicePixelRatio()
+            ..resetViewPadding()
+            ..resetPadding();
+        });
+        await pumpRecordingApp(
+          tester,
+          initialLocation: plannerRoute,
+          surfaceSize: size,
+          expectTextFits: false,
+          extraOverrides: [
+            relayClientProvider.overrideWithValue(FakeRelayClient()),
+            subscriptionServiceProvider.overrideWithValue(
+              FakeSubscriptionService(offering: defaultOffering),
+            ),
+            routeDigestServiceProvider.overrideWithValue(
+              FakeRouteDigestService(digest: _digest),
+            ),
+          ],
+        );
+        await tester.pumpAndSettle();
+        final container = _container(tester);
+        container.read(plusEntitledProvider.notifier).value = false;
+        if (withRoute) {
+          container
+              .read(plannerControllerProvider.notifier)
+              .loadSavedRoute(_route());
+        }
+        await tester.pumpAndSettle();
+
+        await _open(tester);
+        expect(tester.takeException(), isNull);
+        final sheet = tester.getRect(_surface);
+        final end = size.height - bottom;
+        // The bar is under the card.
+        expect(
+          tester.getRect(find.byType(FloatingBarShell)).top,
+          greaterThan(sheet.top),
+        );
+
+        final field = tester.getRect(_inSheet(find.byType(TextField)));
+        final subscribe = tester.getRect(
+          _inSheet(find.widgetWithText(FilledButton, l10n.plusSubscribe)),
+        );
+        expect(field.top, greaterThan(sheet.top));
+        expect(field.bottom, lessThanOrEqualTo(end));
+        expect(subscribe.top, greaterThan(sheet.top));
+        expect(
+          subscribe.bottom,
+          lessThanOrEqualTo(end),
+          reason: 'Subscribe is under the home indicator',
+        );
+
+        // The examples are in the list under them: its end comes up clear
+        // of the home indicator.
+        final list = find
+            .ancestor(
+              of: _inSheet(find.byType(TextField)),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final position = tester.state<ScrollableState>(list).position;
+        position.jumpTo(position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        final chips = _inSheet(find.byType(ActionChip));
+        expect(chips, findsWidgets);
+        expect(
+          tester.getRect(chips.last).bottom,
+          lessThanOrEqualTo(end),
+          reason: 'the last example stays under the home indicator',
+        );
       });
     }
   }
