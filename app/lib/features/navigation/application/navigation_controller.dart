@@ -378,6 +378,11 @@ class NavigationController extends _$NavigationController {
   /// Whether a routing request is out right now.
   bool _rerouting = false;
 
+  /// Whether finding the plan again makes the request in flight pointless.
+  /// A way back, or a re-plan asked for as one, is obsolete once the rider
+  /// is back on the plan; a whole new route they asked for outright is not.
+  bool _cancelOnRestore = false;
+
   /// Cancels the request in flight.
   CancelToken? _cancel;
 
@@ -475,7 +480,7 @@ class NavigationController extends _$NavigationController {
       _rejoinAskedOffM = double.infinity;
       _rejoinTargetM = null;
       _replannedAt = null;
-      _cancelRouting();
+      _resetRouting();
       _setDetour(null);
     }
 
@@ -599,10 +604,10 @@ class NavigationController extends _$NavigationController {
     _guidance = decision.guidance;
 
     // Back on the plan: the branch has done its job, whether or not it ever
-    // reached its own rejoin point.
-    if (decision.restored && detour != null) {
-      _cancelRouting();
-      _setDetour(null);
+    // reached its own rejoin point. So has any automatic routing back to it.
+    if (decision.restored) {
+      if (_rerouting && _cancelOnRestore) _cancelRouting();
+      if (detour != null) _setDetour(null);
     }
     if (decision.speakGuidance && decision.guidance != null) _pulse(now);
     if (decision.speakGuidance &&
@@ -761,7 +766,12 @@ class NavigationController extends _$NavigationController {
         ?.lastPosition;
     if (plan == null || position == null) return;
     _lastAttemptAt = null;
-    _startFullReroute(plan, position, ref.read(navigationClockProvider)());
+    _startFullReroute(
+      plan,
+      position,
+      ref.read(navigationClockProvider)(),
+      cancelOnRestore: false,
+    );
     _refresh();
   }
 
@@ -823,6 +833,7 @@ class NavigationController extends _$NavigationController {
     _lastAttemptAt = now;
     _gap = rerouteGap;
     _rerouting = true;
+    _cancelOnRestore = true;
     final generation = ++_generation;
     final token = CancelToken();
     _cancel = token;
@@ -952,6 +963,7 @@ class NavigationController extends _$NavigationController {
   void _rejoined(int generation, GuidedRoute plan, _Rejoin? best) {
     if (generation != _generation) return;
     _rerouting = false;
+    _cancelOnRestore = false;
     _cancel = null;
     if (best == null) {
       _refresh();
@@ -1009,19 +1021,21 @@ class NavigationController extends _$NavigationController {
   /// end of the ride. The answer takes the plan's place.
   ///
   /// [fromDeparture] marks the re-plan leaving the route asked for, with
-  /// [RerouteMode.newRoute], so the next one waits for [replanMovedM].
+  /// [RerouteMode.newRoute], so once it is adopted the next one waits for
+  /// [replanMovedM].
   void _startFullReroute(
     GuidedRoute plan,
     LatLng position,
     DateTime now, {
     bool fromDeparture = false,
+    bool cancelOnRestore = true,
   }) {
     final backend = _backendFor(now);
     if (backend == null) return;
-    if (fromDeparture) _replannedAt = position;
     _lastAttemptAt = now;
     _gap = rerouteGap;
     _rerouting = true;
+    _cancelOnRestore = cancelOnRestore;
     final generation = ++_generation;
     final token = CancelToken();
     _cancel = token;
@@ -1042,7 +1056,14 @@ class NavigationController extends _$NavigationController {
       backend
           .route(query, cancel: token)
           .then(
-            (result) => _replanned(generation, plan, points, result),
+            (result) => _replanned(
+              generation,
+              plan,
+              points,
+              result,
+              fromDeparture: fromDeparture,
+              departure: position,
+            ),
             onError: (Object error) => _routingFailed(generation, error),
           ),
     );
@@ -1053,10 +1074,13 @@ class NavigationController extends _$NavigationController {
     int generation,
     GuidedRoute plan,
     List<LatLng> waypoints,
-    RouteResult result,
-  ) {
+    RouteResult result, {
+    required bool fromDeparture,
+    required LatLng departure,
+  }) {
     if (generation != _generation) return;
     _rerouting = false;
+    _cancelOnRestore = false;
     _cancel = null;
     final line = result.positions;
     // A one-point answer is no route; the next fix asks again.
@@ -1065,6 +1089,7 @@ class NavigationController extends _$NavigationController {
       return;
     }
     _detours++;
+    if (fromDeparture) _replannedAt = departure;
     _planAlongM = 0;
     _offRouteState = OffRouteState.onRoute;
     _guidance = null;
@@ -1091,6 +1116,7 @@ class NavigationController extends _$NavigationController {
   void _routingFailed(int generation, Object error) {
     if (generation != _generation) return;
     _rerouting = false;
+    _cancelOnRestore = false;
     _cancel = null;
     debugPrint('Navigation: re-route failed: $error');
     _lastAttemptAt = ref.read(navigationClockProvider)();
@@ -1127,12 +1153,20 @@ class NavigationController extends _$NavigationController {
     ref.read(voiceMutedForRideProvider.notifier).reset();
   }
 
-  /// Gives up on the request in flight and forgets the back-off.
+  /// Gives up on the request in flight. The retry pacing stays where it is:
+  /// finding the plan again does not make the router answer any faster.
   void _cancelRouting() {
     _cancel?.cancel('the route changed');
     _cancel = null;
     _generation++;
     _rerouting = false;
+    _cancelOnRestore = false;
+  }
+
+  /// Gives up on the request in flight and forgets the back-off, as a new
+  /// route or ride does.
+  void _resetRouting() {
+    _cancelRouting();
     _lastAttemptAt = null;
     _gap = rerouteGap;
   }
@@ -1186,7 +1220,7 @@ class NavigationController extends _$NavigationController {
   }
 
   void _forget() {
-    _cancelRouting();
+    _resetRouting();
     _rejoinFrom = null;
     _rejoinAskedOffM = double.infinity;
     _rejoinTargetM = null;
