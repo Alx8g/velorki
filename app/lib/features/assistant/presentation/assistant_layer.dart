@@ -18,7 +18,8 @@ import 'assistant_sheet.dart';
 /// It is no modal: nothing dims the app and nothing under the layer is
 /// barred. Outside the card every touch is the map's, or its controls', as
 /// with the planner's card up; only the bar is out of reach, under the card.
-/// It rests as high as the planner's card, which stays as it was under it.
+/// It rests as high as the planner's card, which is lowered under it and
+/// comes back when it has gone.
 Future<ResolvedIntent?> showAssistantLayer(
   BuildContext context, {
   MapController? map,

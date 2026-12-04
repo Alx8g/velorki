@@ -544,8 +544,14 @@ void main() {
     // The card slides in over the planner's: worth a recording.
     await _pose(tester, 'ai-slide-in');
     await _openAssistant(tester);
-    // Under the AI's card the planner's stays where it was.
-    expect(tester.getRect(find.byType(DockingSheetShell)), card);
+    // The planner's card is lowered out from behind the AI's, so none of it
+    // shows above that one.
+    final lowered = tester.getRect(find.byType(DockingSheetShell));
+    expect(lowered.top, greaterThan(card.top + 100));
+    expect(
+      tester.getRect(find.byKey(assistantSheetSurfaceKey)).top,
+      lessThan(lowered.top),
+    );
     final map = c.read(sharedMapControllerProvider)!;
 
     /// Beside the card, the map takes the touch, and the camera moves
@@ -613,11 +619,10 @@ void main() {
     await pumpFor(tester, const Duration(seconds: 2));
     expect(find.byType(AssistantSheet), findsOneWidget);
 
-    // Back closes it, onto the planner's card as it was. Measured again
-    // here: chrome above the map (a chip that came or went while the AI's
-    // card was up) may have moved it since the start, which is not the
-    // AI card's doing.
-    final under = tester.getRect(find.byType(DockingSheetShell));
+    // Back closes it, and the planner's card comes back up to where it was.
+    // Not to the point: chrome above the map (a chip that came or went
+    // while the AI's card was up) has moved it 18 points on the iOS
+    // simulator before, which is not the AI card's doing.
     await _pose(tester, 'ai-slide-out');
     await tester.binding.handlePopRoute();
     await pumpFor(tester, _hold);
@@ -625,7 +630,7 @@ void main() {
     expect(find.byType(AssistantSheet), findsNothing);
     expect(
       tester.getRect(find.byType(DockingSheetShell)).top,
-      closeTo(under.top, 1),
+      closeTo(card.top, 24),
     );
     c.read(plannerControllerProvider.notifier).clear();
     await unmountApp(tester);
