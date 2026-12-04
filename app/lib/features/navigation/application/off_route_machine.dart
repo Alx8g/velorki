@@ -204,9 +204,11 @@ class OffRouteMachine {
 
   /// Takes one fix in and says what it calls for.
   ///
-  /// [distanceFromRouteM] is the distance from the plan, [alongM] how far
-  /// along it the rider last was while on it, and [distanceFromDetourM] the
-  /// distance from the rejoin in use, or `null` while none is.
+  /// [distanceFromRouteM] is the nearest geometric distance from the plan,
+  /// not the distance to whichever pass continuity matched; [alongM] is how
+  /// far along it the rider last was while on it, and [distanceFromDetourM]
+  /// the same nearest geometric distance from the rejoin in use, or `null`
+  /// while none is.
   /// [mode] is the rider's choice for leaving the route: with
   /// [RerouteMode.off] the ride never gets past [OffRouteState.guiding], and
   /// only with [RerouteMode.guideBack] is a way back followed and
