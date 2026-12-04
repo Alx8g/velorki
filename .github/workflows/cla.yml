@@ -7,7 +7,10 @@ name: cla
 # with one comment, and the signature is stored on the `cla-signatures` branch.
 on:
   # pull_request_target, not pull_request: the action writes the signature file
-  # and a comment, which a fork's read-only token cannot do.
+  # and a comment, which a fork's read-only token cannot do. GitHub blocks the
+  # event in public repositories unless an Actions policy allows it (Settings
+  # → Actions → Policies): the one here allows it, and issue_comment, for this
+  # file only. Without it every run ends in `startup_failure` with no log.
   pull_request_target:
     types: [opened, synchronize]
   issue_comment:
