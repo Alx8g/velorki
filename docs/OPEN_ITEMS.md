@@ -115,7 +115,7 @@ Everything still unticked in [STORE_CHECKLIST.md](STORE_CHECKLIST.md).
   rd5 delta updates (`Rd5DiffTool` is a stub).
 - The tile grid overlay on the map; the viewport and the planner's
   missing-tiles banner are already wired.
-- **Data hosting before launch**: the mirror is GitHub Releases, which has no
+- **Data hosting**: the mirror is GitHub Releases, which has no
   service commitment and undocumented bandwidth limits. Decided 2026-09-16:
   move `latest.json` and the files to an S3-compatible object store with free
   egress (Cloudflare R2, or Hetzner Object Storage for a German provider),

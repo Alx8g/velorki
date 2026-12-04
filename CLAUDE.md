@@ -91,7 +91,7 @@ changing structure.
   riders' phones once a build ships: change it additively (new tables or
   nullable columns the app treats as optional) and keep `schema_version`;
   a breaking change bumps the version, and the app skips files it cannot
-  read. Before shipping, change it as freely as needed.
+  read.
 - Riverpod 3 codegen, freezed, Drift. Screens read the map through
   `PlannerMapHost`; nothing outside `features/map` imports maplibre.
 - Maps: `MapChromeInsets` tells the map what a screen's chrome covers;
