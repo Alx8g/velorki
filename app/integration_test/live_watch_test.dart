@@ -204,10 +204,13 @@ void main() {
       watchCommandKey: watchCommandPause,
     });
     await waitForWidget(tester, find.text('PAUSED'));
-    expect(
-      watch.contexts.last[watchStatusKey],
-      watchStatusPaused,
-      reason: 'the wrist shows what the phone is doing',
+    // The wrist shows what the phone is doing. Waited for: the phone's own
+    // screen is drawn a frame or two before the watch is told.
+    await waitUntil(
+      tester,
+      () => watch.contexts.last[watchStatusKey] == watchStatusPaused,
+      describe: 'the watch to be told the ride is paused',
+      onTimeout: () => '${watch.contexts.last}',
     );
 
     watch.receive(<String, Object?>{
