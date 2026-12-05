@@ -1,0 +1,17 @@
+name: cycling_sensors
+description: >-
+  What a bike's Bluetooth sensors send, turned into heart rate, speed,
+  cadence and power. Pure Dart, no Flutter dependency, no radio.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.13.3
+
+dependencies:
+  meta: ^1.16.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
