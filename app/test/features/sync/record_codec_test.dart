@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:velorki/core/db/database.dart';
+import 'package:velorki/features/recording/domain/ride.dart';
 import 'package:velorki/features/sync/data/record_codec.dart';
 import 'package:velorki/features/sync/domain/cloud_record.dart';
 import 'package:velorki_geo/velorki_geo.dart';
@@ -148,6 +149,40 @@ void main() {
     final decoded = (await codec.decodeRide(roundTrip(record)))!;
     expect(decoded.row.geometry.value, row.geometry);
     expect(decoded.row.temperatures.value, row.temperatures);
+  });
+
+  test('ride pause provenance comes back absent, false and true', () async {
+    final start = DateTime.utc(2026, 9, 12, 10);
+    final pauses = <RidePause>[
+      RidePause.manual(
+        startedAt: start,
+        endedAt: start.add(const Duration(minutes: 1)),
+      ),
+      RidePause.automatic(
+        startedAt: start.add(const Duration(minutes: 2)),
+        endedAt: start.add(const Duration(minutes: 3)),
+      ),
+      RidePause.fromJson(<String, Object?>{
+        'start': start.add(const Duration(minutes: 4)).toIso8601String(),
+        'end': start.add(const Duration(minutes: 5)).toIso8601String(),
+      }),
+    ];
+    await db.ridesDao.upsertRide(
+      fullRide(
+        'ride1',
+        points: 5,
+      ).copyWith(pausesJson: Value(encodeRidePauses(pauses))),
+    );
+    final row = (await db.ridesDao.rideById('ride1'))!;
+
+    final record = await codec.encodeRide(row, changedAtMs: 1, routeId: null);
+    final decoded = (await codec.decodeRide(roundTrip(record)))!;
+
+    expect(decoded.row.pausesJson.value, row.pausesJson);
+    expect(
+      decodeRidePauses(decoded.row.pausesJson.value).map((p) => p.automatic),
+      <bool?>[false, true, null],
+    );
   });
 
   test('a ride without temperatures or sensors comes back without', () async {

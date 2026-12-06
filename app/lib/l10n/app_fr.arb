@@ -324,6 +324,7 @@
   "recordingRecoveryFinish": "Terminer",
   "recordingRecoveryDiscard": "Supprimer",
   "recordingFailed": "Impossible de démarrer l’enregistrement : {message}",
+  "recordingStopUnconfirmed": "Le service d’enregistrement n’a pas confirmé l’arrêt. L’enregistrement est toujours là. Réessayez.",
   "recordingNothingRecorded": "Rien n’a été enregistré.",
   "recordingRideName": "Sortie du {date}",
   "rideTimeMorning": "matinale",

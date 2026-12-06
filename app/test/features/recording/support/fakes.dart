@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:geolocator/geolocator.dart' as geo;
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:velorki/core/files/track_exporter.dart';
 import 'package:velorki/core/permissions/location_permission.dart';
 import 'package:velorki/features/planner/domain/route_profile.dart';
@@ -49,6 +50,9 @@ class FakeRecordingService implements RecordingService {
 
   /// When set, [start] throws it.
   RecordingException? startError;
+
+  /// When set, [halt] throws it.
+  RecordingException? haltError;
 
   /// The GPS profile every start was asked for, in order.
   final List<GpsPrecision> precisions = <GpsPrecision>[];
@@ -103,6 +107,8 @@ class FakeRecordingService implements RecordingService {
   @override
   Future<RecordingState?> halt() async {
     calls.add('halt');
+    final error = haltError;
+    if (error != null) throw error;
     running = false;
     return haltedRecording;
   }
@@ -338,8 +344,20 @@ class FakePositionSource implements PositionSource {
   final List<geo.LocationSettings> settings = <geo.LocationSettings>[];
 
   /// Emits a fix [seconds] after 10:00 UTC, [meters] north of 48°/11°.
-  void emit({required int seconds, required double meters, double? ele}) =>
-      _positions.add(fakePosition(seconds: seconds, meters: meters, ele: ele));
+  void emit({
+    required int seconds,
+    required double meters,
+    double? ele,
+    double? speed,
+  }) => _positions.add(
+    fakePosition(
+      seconds: seconds,
+      meters: meters,
+      ele: ele,
+      speed: speed ?? -1,
+      hasSpeed: speed != null,
+    ),
+  );
 
   @override
   Stream<geo.Position> positions(geo.LocationSettings locationSettings) {
@@ -361,11 +379,16 @@ class FakePositionSource implements PositionSource {
 }
 
 /// A geolocator fix for the tests: one degree of latitude is 111194.9266 m.
+///
+/// No speed is measured by default: an arbitrary reported 5 m/s would hide
+/// whether a test is exercising the speed derived from the fixes or the one
+/// the platform merely reported.
 geo.Position fakePosition({
   required int seconds,
   required double meters,
   double? ele,
-  double speed = 5,
+  double speed = -1,
+  bool? hasSpeed,
 }) => geo.Position(
   latitude: 48 + meters / 111194.9266,
   longitude: 11,
@@ -380,8 +403,100 @@ geo.Position fakePosition({
   hasAccuracy: true,
   hasAltitude: ele != null,
   hasHeading: true,
-  hasSpeed: true,
+  hasSpeed: hasSpeed ?? speed >= 0,
 );
+
+/// The main isolate's end of the Android service channel, fed from a test.
+class FakeForegroundServiceControl implements ForegroundServiceControl {
+  /// Whether the service answers as running.
+  bool running = true;
+
+  /// Every message sent towards the task isolate.
+  final List<Object> sent = <Object>[];
+
+  /// Called with every message sent towards the task isolate.
+  void Function(Object data)? onSendToTask;
+
+  /// Starts the task's destruction, as the native service does. The future is
+  /// deliberately not awaited: the real plugin flips its running flag first
+  /// and lets the Dart onDestroy finish asynchronously behind it.
+  Future<void> Function()? onStopService;
+
+  /// How often the service was stopped.
+  int stopServiceCalls = 0;
+
+  /// How often the service was started.
+  int startServiceCalls = 0;
+
+  /// The titles the service was started with, in order.
+  final List<String> startedTitles = <String>[];
+
+  /// What [startService] answers.
+  ServiceRequestResult startResult = const ServiceRequestSuccess();
+
+  final List<void Function(Object data)> _callbacks =
+      <void Function(Object data)>[];
+  final List<Completer<void>> _waiting = <Completer<void>>[];
+
+  /// A future that completes with the next message towards the task isolate.
+  Future<void> nextMessage() {
+    final completer = Completer<void>();
+    _waiting.add(completer);
+    return completer.future;
+  }
+
+  /// Delivers [data] as the task isolate sending it to the UI isolate.
+  void emitFromTask(Object data) {
+    for (final callback in List<void Function(Object data)>.of(_callbacks)) {
+      callback(data);
+    }
+  }
+
+  @override
+  Future<bool> get isRunning async => running;
+
+  @override
+  Future<ServiceRequestResult> startService({
+    required String notificationTitle,
+    required String notificationText,
+    void Function()? callback,
+  }) async {
+    startServiceCalls++;
+    startedTitles.add(notificationTitle);
+    if (startResult is ServiceRequestSuccess) running = true;
+    return startResult;
+  }
+
+  @override
+  Future<void> stopService() async {
+    stopServiceCalls++;
+    running = false;
+    final destroy = onStopService;
+    if (destroy != null) unawaited(destroy());
+  }
+
+  @override
+  void initCommunicationPort() {}
+
+  @override
+  void addTaskDataCallback(void Function(Object data) callback) =>
+      _callbacks.add(callback);
+
+  @override
+  void removeTaskDataCallback(void Function(Object data) callback) =>
+      _callbacks.remove(callback);
+
+  @override
+  void sendDataToTask(Object data) {
+    sent.add(data);
+    onSendToTask?.call(data);
+    final waiting = List<Completer<void>>.of(_waiting);
+    _waiting.clear();
+    for (final completer in waiting) {
+      completer.complete();
+    }
+  }
+}
 
 /// A [ForegroundServiceHost] that records what the recording task asked of the
 /// Android service instead of talking to a platform channel.

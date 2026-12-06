@@ -10,17 +10,55 @@ import 'ride_upload.dart';
 
 /// One interval during which the recording was paused.
 class RidePause {
-  /// Creates a pause.
-  const RidePause({required this.startedAt, this.endedAt, this.seam = false});
+  const RidePause._({
+    required this.startedAt,
+    this.endedAt,
+    required this.seam,
+    required this.automatic,
+  });
+
+  /// A pause the rider opened.
+  const RidePause.manual({required DateTime startedAt, DateTime? endedAt})
+    : this._(
+        startedAt: startedAt,
+        endedAt: endedAt,
+        seam: false,
+        automatic: false,
+      );
+
+  /// A pause auto-pause opened.
+  const RidePause.automatic({required DateTime startedAt, DateTime? endedAt})
+    : this._(
+        startedAt: startedAt,
+        endedAt: endedAt,
+        seam: false,
+        automatic: true,
+      );
+
+  /// A seam between two stretches of recording.
+  ///
+  /// A seam is never a rider pause, so it carries no manual/automatic
+  /// provenance at all.
+  const RidePause.seam({required DateTime startedAt, required DateTime endedAt})
+    : this._(
+        startedAt: startedAt,
+        endedAt: endedAt,
+        seam: true,
+        automatic: null,
+      );
 
   /// Reads a pause back from [toJson].
-  factory RidePause.fromJson(Map<String, Object?> json) => RidePause(
-    startedAt:
-        DateTime.tryParse(json['start'] as String? ?? '')?.toUtc() ??
-        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-    endedAt: DateTime.tryParse(json['end'] as String? ?? '')?.toUtc(),
-    seam: json['seam'] as bool? ?? false,
-  );
+  factory RidePause.fromJson(Map<String, Object?> json) {
+    final automatic = json['automatic'];
+    return RidePause._(
+      startedAt:
+          DateTime.tryParse(json['start'] as String? ?? '')?.toUtc() ??
+          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      endedAt: DateTime.tryParse(json['end'] as String? ?? '')?.toUtc(),
+      seam: json['seam'] as bool? ?? false,
+      automatic: automatic is bool ? automatic : null,
+    );
+  }
 
   /// When the rider (or auto-pause) stopped the recording.
   final DateTime startedAt;
@@ -28,35 +66,72 @@ class RidePause {
   /// When it continued; `null` while the pause is still open.
   final DateTime? endedAt;
 
-  /// Whether this pause is the gap a continued ride was picked up across:
-  /// from the moment the ride was finished to the moment "Continue this ride"
-  /// handed it back to the recorder.
+  /// Whether this pause is a seam between two stretches of recording: the gap
+  /// from finishing a ride to continuing it, or the dead time between a
+  /// recorder that crashed and the one that picked its journal up.
   ///
   /// The flag is kept in the row because the statistics are recomputed from
   /// the whole track every time the ride is saved, and a seam has to stay a
   /// break in them however short it was — see [StatsBreak].
   final bool seam;
 
+  /// Whether auto-pause opened this interval.
+  ///
+  /// The three states are the migration: `true` is an automatic pause,
+  /// `false` is a manual one written by a build that knows pause provenance,
+  /// and `null` is a legacy pause written before the key existed. New rider
+  /// pauses always carry `true` or `false`; only the legacy state is left out
+  /// of the JSON, so re-saving an old ride does not invent provenance it
+  /// never had. A seam carries no rider-pause provenance at all.
+  final bool? automatic;
+
   /// How long the pause lasted, zero while it is still open.
   Duration get duration =>
       endedAt == null ? Duration.zero : endedAt!.difference(startedAt);
 
-  /// This pause as a break in the statistics, or `null` while it is open or
-  /// when it is an ordinary pause, which the gap between the fixes already
-  /// shows.
-  StatsBreak? get asStatsBreak => !seam || endedAt == null
-      ? null
-      : StatsBreak(startedAt: startedAt, endedAt: endedAt!);
+  /// This pause as a break in the statistics, or `null` while it is open.
+  ///
+  /// A manual pause is a break however short it was: the recorder is not
+  /// listening inside one, so the straight line across it is never a ridden
+  /// segment. A seam is the same break between two recordings. An automatic
+  /// pause is not one: it keeps listening, and cutting it out would throw
+  /// away the very movement that ended it. Neither is a legacy pause, whose
+  /// provenance is unknown: before provenance was written no pause was a
+  /// statistics break, and upgrading must not rewrite old rides' numbers.
+  ///
+  /// This hybrid rule is transitional: piece 2 redesigns how automatic
+  /// pauses are handled. The one live/final edge it still carries is a fix
+  /// stamped inside a manual pause but delivered only after the resume: the
+  /// live accumulator can count the next leg from it, while the final pass
+  /// cuts that leg at the pause boundary. Forward-widening a zero-width pause
+  /// that lands exactly on a fix cuts the leg after that fix too; that exact
+  /// microsecond collision is rare, and the collateral matches the live
+  /// accumulator, whose endSegment suppresses the next segment either way.
+  StatsBreak? get asStatsBreak {
+    final end = endedAt;
+    if (end == null || (!seam && automatic != false)) return null;
+    // A break of zero width would not overlap the segment it has to cut;
+    // widening it here keeps the pause's own timestamps honest.
+    final widened = end.isAtSameMomentAs(startedAt)
+        ? end.add(const Duration(microseconds: 1))
+        : end;
+    return StatsBreak(startedAt: startedAt, endedAt: widened);
+  }
 
   /// A copy that ends at [endedAt].
-  RidePause ending(DateTime endedAt) =>
-      RidePause(startedAt: startedAt, endedAt: endedAt, seam: seam);
+  RidePause ending(DateTime endedAt) => RidePause._(
+    startedAt: startedAt,
+    endedAt: endedAt,
+    seam: seam,
+    automatic: automatic,
+  );
 
   /// This pause as JSON, for the `pauses_json` column.
   Map<String, Object?> toJson() => <String, Object?>{
     'start': startedAt.toUtc().toIso8601String(),
     if (endedAt != null) 'end': endedAt!.toUtc().toIso8601String(),
     if (seam) 'seam': true,
+    'automatic': ?automatic,
   };
 
   @override
@@ -65,18 +140,20 @@ class RidePause {
       other is RidePause &&
           other.startedAt == startedAt &&
           other.endedAt == endedAt &&
-          other.seam == seam;
+          other.seam == seam &&
+          other.automatic == automatic;
 
   @override
-  int get hashCode => Object.hash(startedAt, endedAt, seam);
+  int get hashCode => Object.hash(startedAt, endedAt, seam, automatic);
 
   @override
   String toString() =>
-      'RidePause($startedAt → $endedAt${seam ? ', seam' : ''})';
+      'RidePause($startedAt → $endedAt${seam ? ', seam' : ''}'
+      '${automatic == true ? ', automatic' : ''})';
 }
 
-/// The breaks among [pauses]: every seam a continued ride was picked up
-/// across, in the form the statistics take.
+/// The breaks among [pauses], in the form the statistics take: every manual
+/// pause and every seam a continued ride was picked up across.
 List<StatsBreak> statsBreaksOf(List<RidePause> pauses) => <StatsBreak>[
   for (final pause in pauses)
     if (pause.asStatsBreak case final StatsBreak gap) gap,

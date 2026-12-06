@@ -2023,6 +2023,27 @@ void main() {
       await unmountApp(tester);
     });
 
+    testWidgets('an unconfirmed stop keeps the recording and says so', (
+      tester,
+    ) async {
+      final h = await pumpStopped(tester);
+      h.service.haltError = const RecordingShutdownException('stop timeout');
+
+      await tester.tap(saveButton());
+      await settleSheet(tester);
+
+      expect(find.text(l10n.recordingStopUnconfirmed), findsOneWidget);
+      expect(h.service.calls, <String>['pause', 'halt']);
+      expect(h.service.savedNames, isEmpty);
+      expect(
+        find.byTooltip(l10n.recordingFinish),
+        findsOneWidget,
+        reason:
+            'the ride is still waiting to be finished, not saved or dropped',
+      );
+      await unmountApp(tester);
+    });
+
     testWidgets('a name of nothing but spaces falls back to the default', (
       tester,
     ) async {

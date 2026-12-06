@@ -8,6 +8,7 @@ import 'package:velorki/features/recording/data/recording_task_handler.dart';
 import 'package:velorki/features/recording/domain/gps_precision.dart';
 import 'package:velorki/features/recording/domain/recording_snapshot.dart';
 import 'package:velorki/features/recording/domain/recording_state.dart';
+import 'package:velorki/features/recording/domain/ride.dart';
 import 'package:velorki/features/sensors/domain/sensor_snapshot.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
@@ -116,8 +117,36 @@ class _Harness {
 
 DateTime _at(int seconds) => _start.add(Duration(seconds: seconds));
 
+/// A store whose next [writeState] calls fail, as a full or dying disk makes
+/// them fail in the service isolate.
+class _FailingWriteStore extends RecordingStore {
+  _FailingWriteStore(super.directory);
+
+  int failures = 0;
+
+  @override
+  Future<void> writeState(RecordingState state) async {
+    if (failures > 0) {
+      failures--;
+      throw StateError('the state file could not be written');
+    }
+    await super.writeState(state);
+  }
+}
+
 TrackPoint _point({required int seconds, required double meters}) =>
     TrackPoint(LatLng(48 + meters / 111194.9266, 11), time: _at(seconds));
+
+Future<void> _waitForKind(FakeForegroundServiceHost host, String kind) async {
+  while (!host.messageKinds.contains(kind)) {
+    final next = host.nextMessage();
+    if (host.messageKinds.contains(kind)) return;
+    await next.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () => throw StateError('the recorder sent no $kind message'),
+    );
+  }
+}
 
 void main() {
   late Directory directory;
@@ -136,12 +165,16 @@ void main() {
   Future<void> writeState({
     RecordingStatus status = RecordingStatus.active,
     GpsPrecision precision = GpsPrecision.normal,
+    List<RidePause> pauses = const <RidePause>[],
+    String? serviceGeneration,
   }) => store.writeState(
     RecordingState(
       rideId: 'ride-1',
       startedAt: _start,
       status: status,
       precision: precision,
+      pauses: pauses,
+      serviceGeneration: serviceGeneration,
     ),
   );
 
@@ -205,14 +238,54 @@ void main() {
       reason: 'the journalled metres are folded back in, not thrown away',
     );
 
-    // The next fix continues from the last journalled one.
+    // The recorder was dead before the restart, so even this two-second line
+    // is a statistics break rather than distance ridden.
     await h.fix(5, meters: 40);
     await h.tick(6);
     expect(h.latest.pointCount, 5);
-    expect(h.latest.distanceM, closeTo(40, 0.1));
+    expect(h.latest.distanceM, closeTo(30, 0.1));
+    final restarted = await store.readState();
+    expect(restarted!.pauses.single.seam, isTrue);
+    expect(restarted.pauses.single.startedAt, _at(3));
+    expect(restarted.pauses.single.endedAt, _at(4));
 
     await h.dispose();
   });
+
+  test(
+    'a sub-thirty-second crash inside an automatic pause is a break',
+    () async {
+      await writeState(
+        status: RecordingStatus.paused,
+        pauses: <RidePause>[RidePause.automatic(startedAt: _at(3))],
+      );
+      await writeJournal(3);
+
+      final h = _Harness(store);
+      await h.start(seconds: 10);
+
+      final restarted = await store.readState();
+      expect(restarted!.pauses, hasLength(2));
+      expect(restarted.pauses.first.seam, isTrue);
+      expect(restarted.pauses.first.startedAt, _at(2));
+      expect(restarted.pauses.first.endedAt, _at(10));
+      expect(restarted.pauses.last.automatic, isTrue);
+      expect(restarted.pauses.last.endedAt, isNull);
+      expect(h.latest.distanceM, closeTo(20, 0.1));
+
+      await h.command(recordingCommandResume);
+      // Nine seconds after the last pre-crash fix, far inside the thirty-second
+      // gap rule: without the seam these twenty metres would look ridden.
+      await h.fix(11, meters: 40);
+      await h.fix(12, meters: 50);
+      await h.tick(12);
+
+      expect(h.latest.distanceM, closeTo(30, 0.1));
+      expect(h.latest.moving, const Duration(seconds: 3));
+
+      await h.dispose();
+    },
+  );
 
   test('sends a snapshot to the UI for every repeat event', () async {
     await writeState();
@@ -305,7 +378,7 @@ void main() {
   });
 
   test('acknowledges a stop once the journal is closed', () async {
-    await writeState();
+    await writeState(serviceGeneration: 'generation-1');
     await writeJournal(4);
 
     final h = _Harness(store);
@@ -316,6 +389,8 @@ void main() {
     await h.command(recordingCommandStop);
 
     expect(h.host.messageKinds.last, recordingStoppedMessage);
+    expect(h.host.messages.last[recordingRideIdKey], 'ride-1');
+    expect(h.host.messages.last[recordingGenerationKey], 'generation-1');
     expect(
       await store.readJournal('ride-1'),
       hasLength(5),
@@ -336,6 +411,108 @@ void main() {
 
     await h.dispose();
   });
+
+  test('a stop queued during startup makes a later pause inert', () async {
+    await writeState();
+    await writeJournal(2);
+
+    final h = _Harness(store);
+    h.now = _at(4);
+    final starting = h.handler.onStart(h.now, TaskStarter.developer);
+    h.handler.onReceiveData(<String, Object?>{
+      recordingCommandKey: recordingCommandStop,
+    });
+    h.handler.onReceiveData(<String, Object?>{
+      recordingCommandKey: recordingCommandPause,
+    });
+    await starting;
+    await _waitForKind(h.host, recordingStoppedMessage);
+
+    final stopped = await store.readState();
+    expect(stopped!.pauses, hasLength(1));
+    expect(
+      stopped.pauses.single.seam,
+      isTrue,
+      reason: 'the pause that arrived after the terminal stop stayed inert',
+    );
+
+    await h.dispose();
+  });
+
+  test(
+    'a failed startup write does not orphan the partly started engine',
+    () async {
+      final failing = _FailingWriteStore(directory);
+      store = failing;
+      await writeState();
+      await writeJournal(2);
+      failing.failures = 1;
+
+      final h = _Harness(store);
+      h.now = _at(4);
+      await expectLater(
+        h.handler.onStart(h.now, TaskStarter.developer),
+        throwsStateError,
+      );
+      expect(
+        h.fixes.hasListener,
+        isTrue,
+        reason: 'the engine subscribed before its first state write failed',
+      );
+
+      await h.fix(5, meters: 20);
+      await h.handler.onDestroy(h.now, false);
+
+      expect(h.host.messageKinds, contains(recordingStoppedMessage));
+      expect(
+        h.fixes.hasListener,
+        isFalse,
+        reason:
+            'the destruction path still reached the engine and let the GPS go',
+      );
+      expect(
+        await store.readJournal('ride-1'),
+        hasLength(3),
+        reason:
+            'the journal the engine had already opened was closed, not dropped',
+      );
+
+      await h.fixes.close();
+    },
+  );
+
+  test(
+    'no terminal signal goes out when the final state write fails',
+    () async {
+      final failing = _FailingWriteStore(directory);
+      store = failing;
+      await writeState();
+      await writeJournal(2);
+      failing.failures = 2;
+
+      final h = _Harness(store);
+      h.now = _at(4);
+      await expectLater(
+        h.handler.onStart(h.now, TaskStarter.developer),
+        throwsStateError,
+      );
+
+      await h.handler.onDestroy(h.now, false);
+
+      expect(
+        h.host.messageKinds,
+        isNot(contains(recordingStoppedMessage)),
+        reason: 'the terminal signal means the final state write landed',
+      );
+      expect(
+        h.fixes.hasListener,
+        isFalse,
+        reason: 'even that failure may not leave the GPS subscription behind',
+      );
+
+      await h.fixes.close();
+    },
+  );
 
   test('updates the notification at most every five seconds', () async {
     await writeState();

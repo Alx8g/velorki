@@ -42,18 +42,22 @@ class _Harness {
     RecordingStatus status = RecordingStatus.active,
     List<TrackPoint> seed = const <TrackPoint>[],
     List<RidePause> pauses = const <RidePause>[],
+    Map<String, Object?>? stateJson,
   }) async {
     journal = store.openJournal('ride-1');
     await journal.open();
+    final initialState = stateJson == null
+        ? RecordingState(
+            rideId: 'ride-1',
+            startedAt: now,
+            status: status,
+            pauses: pauses,
+          )
+        : RecordingState.fromJson(stateJson)!;
     engine = RecordingEngine(
       store: store,
       journal: journal,
-      initialState: RecordingState(
-        rideId: 'ride-1',
-        startedAt: now,
-        status: status,
-        pauses: pauses,
-      ),
+      initialState: initialState,
       fixes: fixes.stream,
       ticks: ticks.stream,
       clock: () => now,
@@ -243,6 +247,15 @@ void main() {
     await h.engine.resume();
     await h.fix(5, meters: 120);
     expect(h.engine.stats.pointCount, 2);
+    expect(
+      h.engine.stats.distanceM,
+      0,
+      reason: 'the straight line across the pause was not ridden',
+    );
+
+    await h.fix(6, meters: 140);
+    expect(h.engine.stats.distanceM, closeTo(20, 0.1));
+    expect(h.engine.stats.movingTime, const Duration(seconds: 1));
 
     final state = await store.readState();
     expect(state!.status, RecordingStatus.active);
@@ -251,7 +264,7 @@ void main() {
     expect(state.pauses.single.endedAt, DateTime.utc(2026, 9, 12, 10, 0, 4));
 
     await h.engine.stop();
-    expect(await store.readJournal('ride-1'), hasLength(2));
+    expect(await store.readJournal('ride-1'), hasLength(3));
     await h.dispose();
   });
 
@@ -293,6 +306,74 @@ void main() {
     await h.dispose();
   });
 
+  test('a restarted automatic pause still resumes itself', () async {
+    final h = _Harness(store);
+    await h.start(
+      stateJson: <String, Object?>{
+        'rideId': 'ride-1',
+        'startedAt': '2026-09-12T10:00:00.000Z',
+        'status': 'paused',
+        'pauses': <Map<String, Object?>>[
+          <String, Object?>{
+            'start': '2026-09-12T09:59:50.000Z',
+            'automatic': true,
+          },
+        ],
+      },
+    );
+
+    expect(h.engine.isAutoPaused, isTrue);
+    await h.fix(1, meters: 0);
+    expect(h.engine.status, RecordingStatus.paused);
+    await h.fix(2, meters: 10);
+
+    expect(h.engine.status, RecordingStatus.active);
+    expect(h.engine.isAutoPaused, isFalse);
+
+    await h.engine.stop();
+    await h.dispose();
+  });
+
+  test(
+    'a restart inside an open manual pause keeps its line out of the stats',
+    () async {
+      // What a restarted foreground service sees: the journalled fixes, and a
+      // state file whose pause is still open. Two seconds later the rider is
+      // twenty metres on — inside the thirty-second gap rule, but not ridden.
+      final h = _Harness(store);
+      await h.start(
+        status: RecordingStatus.paused,
+        seed: <TrackPoint>[
+          TrackPoint(
+            const LatLng(48, 11),
+            time: DateTime.utc(2026, 9, 12, 9, 59, 58),
+          ),
+          TrackPoint(
+            const LatLng(48.0001, 11),
+            time: DateTime.utc(2026, 9, 12, 9, 59, 59),
+          ),
+        ],
+        pauses: <RidePause>[
+          RidePause.manual(startedAt: DateTime.utc(2026, 9, 12, 9, 59, 59)),
+        ],
+      );
+      await h.engine.resume();
+
+      await h.fix(1, meters: 31.12);
+      expect(h.engine.stats.pointCount, 3);
+      expect(h.engine.stats.distanceM, closeTo(11.12, 0.01));
+      expect(h.engine.stats.movingTime, const Duration(seconds: 1));
+
+      await h.fix(3, meters: 51.12);
+      await h.tick(3);
+      expect(h.latest.distanceM, closeTo(31.12, 0.05));
+      expect(h.latest.moving, const Duration(seconds: 3));
+
+      await h.engine.stop();
+      await h.dispose();
+    },
+  );
+
   test('a seam is a break however short the gap across it is', () async {
     // What "Continue this ride" hands the engine: the ride's own fixes, and a
     // seam from the moment it was stopped to the moment it was picked up —
@@ -312,10 +393,9 @@ void main() {
         ),
       ],
       pauses: <RidePause>[
-        RidePause(
+        RidePause.seam(
           startedAt: DateTime.utc(2026, 9, 12, 9, 59, 59),
           endedAt: DateTime.utc(2026, 9, 12, 10),
-          seam: true,
         ),
       ],
     );

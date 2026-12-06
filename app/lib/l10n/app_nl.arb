@@ -324,6 +324,7 @@
   "recordingRecoveryFinish": "Beëindigen",
   "recordingRecoveryDiscard": "Weggooien",
   "recordingFailed": "Opname kon niet worden gestart: {message}",
+  "recordingStopUnconfirmed": "De opnamedienst heeft het stoppen niet bevestigd. De opname is er nog. Probeer het opnieuw.",
   "recordingNothingRecorded": "Er is niets opgenomen.",
   "recordingRideName": "Rit {date}",
   "rideTimeMorning": "Ochtend",

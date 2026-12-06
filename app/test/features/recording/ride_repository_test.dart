@@ -154,7 +154,7 @@ void main() {
         endedAt: DateTime.utc(2026, 9, 12, 10, 0, 2),
         routeId: 'route-1',
         pauses: <RidePause>[
-          RidePause(
+          RidePause.manual(
             startedAt: DateTime.utc(2026, 9, 12, 10, 1),
             endedAt: DateTime.utc(2026, 9, 12, 10, 2),
           ),
@@ -438,6 +438,37 @@ void main() {
       expect(await repository.rideById('ride-x'), isNotNull);
       expect(store.journalFile('ride-x').existsSync(), isFalse);
       expect(await store.readState(), isNull);
+    });
+
+    test('finishing an interrupted recording closes its open pause', () async {
+      final state = RecordingState(
+        rideId: 'ride-open-pause',
+        startedAt: DateTime.utc(2026, 9, 12, 10),
+        status: RecordingStatus.paused,
+        pauses: <RidePause>[
+          RidePause.manual(startedAt: DateTime.utc(2026, 9, 12, 10, 0, 2)),
+        ],
+      );
+      await store.writeState(state);
+      final journal = store.openJournal(state.rideId);
+      await journal.open();
+      for (final point in _track(4)) {
+        await journal.append(point);
+      }
+      await journal.close();
+
+      // Hours can pass before the rider answers the recovery dialog; the end
+      // still belongs at the last fix the dead recorder journalled.
+      now = DateTime.utc(2026, 9, 12, 13);
+      final ride = await continuing.finishInterrupted(
+        state,
+        rideName: 'Recovered ride',
+      );
+
+      expect(ride, isNotNull);
+      expect(ride!.pauses.single.endedAt, DateTime.utc(2026, 9, 12, 10, 0, 3));
+      final stored = await repository.rideById(ride.id);
+      expect(stored!.pauses.single.endedAt, isNotNull);
     });
 
     test('resumes an interrupted recording where it left off', () async {

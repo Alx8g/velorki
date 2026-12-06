@@ -21,7 +21,7 @@ import 'recording_positions.dart';
 import 'recording_task_handler.dart';
 import 'ride_repository.dart';
 
-/// Starting a recording failed.
+/// A recording service operation failed.
 class RecordingException implements LocalizedException {
   /// Creates the exception.
   const RecordingException(this.message);
@@ -34,6 +34,19 @@ class RecordingException implements LocalizedException {
 
   @override
   String toString() => 'RecordingException: $message';
+}
+
+/// Stopping the recorder was not confirmed, so its journal and state file
+/// were left in place for recovery.
+final class RecordingShutdownException extends RecordingException {
+  /// Creates the exception.
+  const RecordingShutdownException(super.message);
+
+  @override
+  String describe(AppLocalizations l10n) => l10n.recordingStopUnconfirmed;
+
+  @override
+  String toString() => 'RecordingShutdownException: $message';
 }
 
 /// Everything the recording UI may ask of the recorder.
@@ -77,7 +90,9 @@ abstract class RecordingService {
   /// Finishes the ride and writes it to the database.
   ///
   /// Returns the saved ride, or `null` when too little was recorded to keep —
-  /// the journal and the state file are removed either way.
+  /// the journal and the state file are removed either way. Throws
+  /// [RecordingShutdownException] when the recorder could not confirm that it
+  /// stopped; nothing is finalised or deleted then.
   Future<Ride?> stop({required String rideName});
 
   /// Stops the recorder without writing anything, and hands back the
@@ -88,7 +103,9 @@ abstract class RecordingService {
   /// into a ride, [discardInterrupted] throws it away, and a crash in between
   /// leaves the launch check to offer the rider the same two choices.
   ///
-  /// Returns `null` when nothing was being recorded.
+  /// Returns `null` when nothing was being recorded. Throws
+  /// [RecordingShutdownException] when the recorder could not confirm that it
+  /// stopped; the journal and the state file stay in place for recovery then.
   Future<RecordingState?> halt();
 
   /// Re-subscribes to a recorder that outlived the UI. Returns whether one was
@@ -186,16 +203,28 @@ abstract base class BaseRecordingService implements RecordingService {
     GpsPrecision precision = GpsPrecision.normal,
   }) async {
     if (await isRunning) return;
-    final opened = await store;
-    await opened.writeJournal(ride.id, ride.points);
-    final state = continuationState(ride, precision: precision);
-    await opened.writeState(state);
-    await rides.clearUploads(ride.id);
+    final state = await prepareContinuation(ride, precision: precision);
     await resumeInterrupted(
       state,
       notificationTitle: notificationTitle,
       precision: precision,
     );
+  }
+
+  /// Writes the journal and the interrupted state that continuing [ride]
+  /// starts from, and forgets the ride's uploads. The Android implementation
+  /// runs this inside its shutdown critical section before it resumes.
+  @protected
+  Future<RecordingState> prepareContinuation(
+    Ride ride, {
+    required GpsPrecision precision,
+  }) async {
+    final opened = await store;
+    await opened.writeJournal(ride.id, ride.points);
+    final state = continuationState(ride, precision: precision);
+    await opened.writeState(state);
+    await rides.clearUploads(ride.id);
+    return state;
   }
 
   /// The recording that continues [ride]; see [continueRide].
@@ -210,7 +239,7 @@ abstract base class BaseRecordingService implements RecordingService {
     precision: precision,
     pauses: <RidePause>[
       ...ride.pauses,
-      RidePause(startedAt: ride.endedAt, endedAt: clock().toUtc(), seam: true),
+      RidePause.seam(startedAt: ride.endedAt, endedAt: clock().toUtc()),
     ],
   );
 
@@ -230,6 +259,30 @@ abstract base class BaseRecordingService implements RecordingService {
   void publish(RecordingSnapshot snapshot) {
     _lastSnapshot = snapshot.status == RecordingStatus.idle ? null : snapshot;
     if (!snapshotSink.isClosed) snapshotSink.add(snapshot);
+  }
+
+  /// The state a recovered recording is resumed with.
+  ///
+  /// A crash can leave the pause the recorder was sitting in open. Closing it
+  /// at the moment the rider picks the recording up keeps the pause boundary
+  /// exact when the ride is finished.
+  @protected
+  RecordingState resumedState(RecordingState state, {GpsPrecision? precision}) {
+    final pauses = state.pauses;
+    final openPause =
+        state.status == RecordingStatus.paused &&
+        pauses.isNotEmpty &&
+        pauses.last.endedAt == null;
+    return state.copyWith(
+      status: RecordingStatus.active,
+      precision: precision,
+      pauses: openPause
+          ? <RidePause>[
+              ...pauses.take(pauses.length - 1),
+              pauses.last.ending(clock().toUtc()),
+            ]
+          : pauses,
+    );
   }
 
   /// A fresh recording state for a ride that starts now.
@@ -273,13 +326,38 @@ abstract base class BaseRecordingService implements RecordingService {
       startedAt: state.startedAt,
       endedAt: points.last.time ?? clock().toUtc(),
       routeId: state.routeId,
-      pauses: state.pauses,
+      pauses: _pausesForFinish(
+        state.pauses,
+        lastEvidenceAt: points.last.time,
+        finishedAt: clock().toUtc(),
+      ),
       notes: continued?.notes,
     );
     await opened.deleteJournal(state.rideId);
     await opened.clearState();
     _lastSnapshot = null;
     return ride;
+  }
+
+  /// The pauses to store with a finished ride.
+  ///
+  /// A crash can leave the last one open, and permanent data must not. The end
+  /// is bounded by the last journalled evidence rather than by the moment the
+  /// rider answers the recovery dialog, which may be hours later: after that
+  /// fix there is no proof the old recorder was still alive. A pause that only
+  /// began after that evidence is closed at its own start, never backwards;
+  /// without a timestamped fix the finish time is the only bound there is.
+  List<RidePause> _pausesForFinish(
+    List<RidePause> pauses, {
+    required DateTime? lastEvidenceAt,
+    required DateTime finishedAt,
+  }) {
+    if (pauses.isEmpty || pauses.last.endedAt != null) return pauses;
+    final open = pauses.last;
+    final evidence = lastEvidenceAt?.toUtc();
+    var end = evidence ?? finishedAt;
+    if (end.isBefore(open.startedAt)) end = open.startedAt;
+    return <RidePause>[...pauses.take(pauses.length - 1), open.ending(end)];
   }
 }
 
@@ -299,10 +377,15 @@ final class MainIsolateRecordingService extends BaseRecordingService {
     super.clock,
     this.platform,
     this.sensors,
+    this.ticks,
   });
 
   /// Where the fixes come from.
   final PositionSource positions;
+
+  /// What drives the one-second snapshot and auto-pause events; injected by
+  /// the tests so they do not wait on wall-clock time.
+  final Stream<DateTime> Function()? ticks;
 
   /// What the paired sensors are saying; the hub lives in this isolate, so
   /// the engine simply reads it.
@@ -339,7 +422,7 @@ final class MainIsolateRecordingService extends BaseRecordingService {
     if (_engine != null) return;
     final opened = await store;
     await _run(
-      state.copyWith(status: RecordingStatus.active, precision: precision),
+      resumedState(state, precision: precision),
       seed: await opened.readJournal(state.rideId),
     );
   }
@@ -385,22 +468,25 @@ final class MainIsolateRecordingService extends BaseRecordingService {
     required List<TrackPoint> seed,
   }) async {
     final opened = await store;
-    await opened.writeState(state);
-    final journal = opened.openJournal(state.rideId);
+    final restarted = state.withInterruptionSeam(
+      lastEvidenceAt: seed.isEmpty ? null : seed.last.time,
+      restartedAt: clock().toUtc(),
+    );
+    await opened.writeState(restarted);
+    final journal = opened.openJournal(restarted.rideId);
     await journal.open();
     final engine = RecordingEngine(
       store: opened,
       journal: journal,
-      initialState: state,
+      initialState: restarted,
       fixes: recordingFixes(
         positions,
         platform: platform,
         precision: state.precision,
       ),
-      ticks: Stream<DateTime>.periodic(
-        const Duration(seconds: 1),
-        (_) => clock(),
-      ),
+      ticks:
+          ticks?.call() ??
+          Stream<DateTime>.periodic(const Duration(seconds: 1), (_) => clock()),
       clock: clock,
       sensors: sensors,
     )..seed(seed);
@@ -413,9 +499,112 @@ final class MainIsolateRecordingService extends BaseRecordingService {
 /// Id of the recording notification, so it is replaced rather than stacked.
 const int recordingServiceId = 4711;
 
-/// Sends one message to the recording task; a seam over
-/// `FlutterForegroundTask.sendDataToTask`, which needs a platform channel.
-typedef SendToRecordingTask = void Function(Map<String, Object?> message);
+/// The main isolate's channel to the Android foreground service.
+///
+/// Behind an interface because every method is a plugin static that reaches
+/// for a platform channel: the service/handler ordering only exists when both
+/// sides can run in one test.
+abstract interface class ForegroundServiceControl {
+  /// Whether the foreground service is running.
+  Future<bool> get isRunning;
+
+  /// Starts the foreground service.
+  Future<ServiceRequestResult> startService({
+    required String notificationTitle,
+    required String notificationText,
+    void Function()? callback,
+  });
+
+  /// Stops the foreground service.
+  Future<void> stopService();
+
+  /// Opens the port messages from the service arrive on.
+  void initCommunicationPort();
+
+  /// Subscribes [callback] to messages from the service.
+  void addTaskDataCallback(void Function(Object data) callback);
+
+  /// Removes [callback].
+  void removeTaskDataCallback(void Function(Object data) callback);
+
+  /// Sends [data] to the service isolate.
+  void sendDataToTask(Object data);
+}
+
+/// [ForegroundServiceControl] over the `FlutterForegroundTask` statics.
+final class FlutterForegroundServiceControl
+    implements ForegroundServiceControl {
+  /// Creates the channel.
+  const FlutterForegroundServiceControl();
+
+  @override
+  Future<bool> get isRunning => FlutterForegroundTask.isRunningService;
+
+  @override
+  Future<ServiceRequestResult> startService({
+    required String notificationTitle,
+    required String notificationText,
+    void Function()? callback,
+  }) {
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: 'velorki_recording',
+        channelName: notificationTitle,
+        channelImportance: NotificationChannelImportance.LOW,
+        priority: NotificationPriority.LOW,
+        onlyAlertOnce: true,
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(),
+      foregroundTaskOptions: ForegroundTaskOptions(
+        // One event per second drives the snapshot and the auto-pause clock.
+        eventAction: ForegroundTaskEventAction.repeat(1000),
+        // The CPU has to stay awake with the screen off; this is the wake lock
+        // that matters, wakelock_plus only keeps the display on.
+        allowWakeLock: true,
+        allowWifiLock: false,
+        allowAutoRestart: true,
+      ),
+    );
+    return FlutterForegroundTask.startService(
+      serviceId: recordingServiceId,
+      serviceTypes: const [ForegroundServiceTypes.location],
+      notificationTitle: notificationTitle,
+      notificationText: notificationText,
+      callback: callback,
+    );
+  }
+
+  @override
+  Future<void> stopService() async {
+    await FlutterForegroundTask.stopService();
+  }
+
+  @override
+  void initCommunicationPort() => FlutterForegroundTask.initCommunicationPort();
+
+  @override
+  void addTaskDataCallback(void Function(Object data) callback) =>
+      FlutterForegroundTask.addTaskDataCallback(callback);
+
+  @override
+  void removeTaskDataCallback(void Function(Object data) callback) =>
+      FlutterForegroundTask.removeTaskDataCallback(callback);
+
+  @override
+  void sendDataToTask(Object data) =>
+      FlutterForegroundTask.sendDataToTask(data);
+}
+
+final class _UnresolvedShutdown {
+  _UnresolvedShutdown({required this.rideId, required this.generation});
+
+  final String? rideId;
+  final String? generation;
+  final Completer<void> terminal = Completer<void>();
+
+  bool accepts(Object? terminalRideId, Object? terminalGeneration) =>
+      rideId == terminalRideId && generation == terminalGeneration;
+}
 
 /// The recorder on Android: a foreground service with the `location` type.
 ///
@@ -429,8 +618,12 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
     required super.rides,
     super.uuid,
     super.clock,
-    SendToRecordingTask? sendToTask,
-  }) : _sendToTask = sendToTask ?? FlutterForegroundTask.sendDataToTask;
+    this.control = const FlutterForegroundServiceControl(),
+    Duration? stopSignalTimeout,
+    Duration? unresolvedShutdownTimeout,
+  }) : _stopSignalTimeout = stopSignalTimeout ?? const Duration(seconds: 3),
+       _unresolvedShutdownTimeout =
+           unresolvedShutdownTimeout ?? const Duration(seconds: 10);
 
   /// At most one sensor snapshot this often reaches the service isolate.
   ///
@@ -438,10 +631,15 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
   /// second at best, so anything faster would only cost wake-ups.
   static const Duration sensorInterval = Duration(seconds: 1);
 
-  final SendToRecordingTask _sendToTask;
+  final Duration _stopSignalTimeout;
+  final Duration _unresolvedShutdownTimeout;
+
+  /// The channel this service talks to the foreground service through.
+  final ForegroundServiceControl control;
 
   bool _listening = false;
-  Completer<void>? _stopped;
+  Future<void> _entries = Future<void>.value();
+  _UnresolvedShutdown? _unresolvedShutdown;
   SensorSnapshot? _sensorsSent;
   SensorSnapshot? _sensorsPending;
   DateTime? _sensorsAt;
@@ -473,42 +671,96 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
     _sensorsPending = null;
     _sensorsSent = snapshot;
     _sensorsAt = clock();
-    _sendToTask(<String, Object?>{
+    control.sendDataToTask(<String, Object?>{
       recordingMessageKind: recordingSensorsMessage,
       ...snapshot.toMap(),
     });
   }
 
   @override
-  Future<bool> get isRunning => FlutterForegroundTask.isRunningService;
+  Future<bool> get isRunning => control.isRunning;
 
   @override
   Future<void> start({
     required String notificationTitle,
     String? routeId,
     GpsPrecision precision = GpsPrecision.normal,
-  }) async {
+  }) => _serialized(() async {
+    await _awaitShutdownBoundary();
     if (await isRunning) return;
     final opened = await store;
-    final state = newState(routeId: routeId, precision: precision);
+    final state = newState(
+      routeId: routeId,
+      precision: precision,
+    ).copyWith(serviceGeneration: _uuid.v4());
     await opened.deleteJournal(state.rideId);
     await opened.writeState(state);
     await _startService(notificationTitle);
-  }
+  });
 
   @override
   Future<void> resumeInterrupted(
     RecordingState state, {
     required String notificationTitle,
     GpsPrecision? precision,
-  }) async {
+  }) => _serialized(() async {
+    await _awaitShutdownBoundary();
     if (await isRunning) return;
-    final opened = await store;
-    await opened.writeState(
-      state.copyWith(status: RecordingStatus.active, precision: precision),
+    await _startResumedGeneration(
+      state,
+      notificationTitle: notificationTitle,
+      precision: precision,
     );
+  });
+
+  @override
+  Future<void> continueRide(
+    Ride ride, {
+    required String notificationTitle,
+    GpsPrecision precision = GpsPrecision.normal,
+  }) => _serialized(() async {
+    await _awaitShutdownBoundary();
+    if (await isRunning) return;
+    final state = await prepareContinuation(ride, precision: precision);
+    await _startResumedGeneration(
+      state,
+      notificationTitle: notificationTitle,
+      precision: precision,
+    );
+  });
+
+  /// Writes [state] for the service generation that is about to start and
+  /// starts it. The caller holds the shutdown boundary and has already found
+  /// no service running.
+  Future<void> _startResumedGeneration(
+    RecordingState state, {
+    required String notificationTitle,
+    GpsPrecision? precision,
+  }) async {
+    final opened = await store;
+    final restarted = resumedState(
+      state,
+      precision: precision,
+    ).copyWith(serviceGeneration: _uuid.v4());
+    await opened.writeState(restarted);
     await _startService(notificationTitle);
   }
+
+  @override
+  Future<Ride?> finishInterrupted(
+    RecordingState state, {
+    required String rideName,
+  }) => _serialized(() async {
+    await _awaitShutdownBoundary();
+    return super.finishInterrupted(state, rideName: rideName);
+  });
+
+  @override
+  Future<void> discardInterrupted(RecordingState state) =>
+      _serialized(() async {
+        await _awaitShutdownBoundary();
+        await super.discardInterrupted(state);
+      });
 
   @override
   Future<void> pause() async => _command(recordingCommandPause);
@@ -517,28 +769,113 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
   Future<void> resume() async => _command(recordingCommandResume);
 
   @override
-  Future<Ride?> stop({required String rideName}) async {
-    final state = await halt();
+  Future<Ride?> stop({required String rideName}) => _serialized(() async {
+    final state = await _haltCritical();
     return state == null ? null : finalize(state, rideName: rideName);
-  }
+  });
 
   @override
-  Future<RecordingState?> halt() async {
-    final state = await pendingState();
-    if (await isRunning) {
-      final stopped = _stopped = Completer<void>();
+  Future<RecordingState?> halt() => _serialized(_haltCritical);
+
+  /// Stops the current generation, resolving an earlier unconfirmed shutdown
+  /// first.
+  ///
+  /// The terminal signal means the journal is closed and the last state write
+  /// has landed. Until it arrives the shutdown is a critical section: every
+  /// entry that can finalise, delete or start a recording waits here, so the
+  /// generation still writing cannot overlap with its replacement. If the
+  /// write is truly hung this stays unresolved until the wedged service
+  /// process dies; keeping the rider from starting over it is the correct
+  /// degradation.
+  Future<RecordingState?> _haltCritical() async {
+    await _awaitShutdownBoundary();
+    if (!await isRunning) return pendingState();
+
+    final current = await pendingState();
+    final shutdown = _UnresolvedShutdown(
+      rideId: current?.rideId,
+      generation: current?.serviceGeneration,
+    );
+    _unresolvedShutdown = shutdown;
+    _attach();
+    try {
       _command(recordingCommandStop);
-      // The acknowledgement means the journal is closed. If it never comes,
-      // stopping the service runs onDestroy, which closes it too.
-      await stopped.future.timeout(
-        const Duration(seconds: 3),
-        onTimeout: () {},
-      );
-      _stopped = null;
-      await FlutterForegroundTask.stopService();
+      // flutter_foreground_task does not expose onDestroy's Dart completion:
+      // stopService returns when the native running flag flips, which can be
+      // before the isolate has closed the journal and written the last state.
+      // The terminal message is the only proof of that completion, so the
+      // fallback service stop has to be awaited for the same signal too.
+      await _terminalWithin(shutdown, _stopSignalTimeout);
+      await control.stopService();
+      if (!shutdown.terminal.isCompleted) {
+        await _terminalWithin(shutdown, _stopSignalTimeout);
+      }
+      if (!shutdown.terminal.isCompleted) {
+        throw const RecordingShutdownException(
+          'the terminal stop signal did not arrive',
+        );
+      }
+      // Read after the stop, not before the command: the service may still
+      // have been writing its restart seam or a pause already on its way.
+      return await pendingState();
+    } finally {
+      if (shutdown.terminal.isCompleted) {
+        _clearUnresolvedShutdown(shutdown);
+      }
     }
+  }
+
+  /// Waits for the terminal signal of an earlier unconfirmed shutdown.
+  ///
+  /// A bounded wait, but a generous one: once the signal arrives the files are
+  /// consistent again, while replacing the generation before it would make the
+  /// late write corrupt or lose the ride. Timing out fails closed through the
+  /// same unconfirmed-shutdown error the first stop used.
+  Future<void> _awaitShutdownBoundary() async {
+    final shutdown = _unresolvedShutdown;
+    if (shutdown == null) return;
+    _attach();
+    if (!await _terminalWithin(shutdown, _unresolvedShutdownTimeout)) {
+      throw const RecordingShutdownException(
+        'the terminal stop signal did not arrive',
+      );
+    }
+    _clearUnresolvedShutdown(shutdown);
+  }
+
+  Future<bool> _terminalWithin(
+    _UnresolvedShutdown shutdown,
+    Duration timeout,
+  ) async {
+    if (shutdown.terminal.isCompleted) return true;
+    try {
+      await shutdown.terminal.future.timeout(timeout);
+      return true;
+    } on TimeoutException {
+      return shutdown.terminal.isCompleted;
+    }
+  }
+
+  void _clearUnresolvedShutdown(_UnresolvedShutdown shutdown) {
+    if (!identical(_unresolvedShutdown, shutdown)) return;
+    _unresolvedShutdown = null;
     _detach();
-    return state;
+  }
+
+  /// Runs one persistent recording operation at a time. A timed-out shutdown
+  /// leaves only its terminal future behind; because every later entry queues
+  /// here and then awaits that future before touching the files, no two
+  /// service generations can overlap.
+  Future<T> _serialized<T>(Future<T> Function() entry) {
+    final completer = Completer<T>();
+    _entries = _entries.then((_) async {
+      try {
+        completer.complete(await entry());
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    return completer.future;
   }
 
   @override
@@ -559,28 +896,7 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
 
   Future<void> _startService(String notificationTitle) async {
     _attach();
-    FlutterForegroundTask.init(
-      androidNotificationOptions: AndroidNotificationOptions(
-        channelId: 'velorki_recording',
-        channelName: notificationTitle,
-        channelImportance: NotificationChannelImportance.LOW,
-        priority: NotificationPriority.LOW,
-        onlyAlertOnce: true,
-      ),
-      iosNotificationOptions: const IOSNotificationOptions(),
-      foregroundTaskOptions: ForegroundTaskOptions(
-        // One event per second drives the snapshot and the auto-pause clock.
-        eventAction: ForegroundTaskEventAction.repeat(1000),
-        // The CPU has to stay awake with the screen off; this is the wake lock
-        // that matters, wakelock_plus only keeps the display on.
-        allowWakeLock: true,
-        allowWifiLock: false,
-        allowAutoRestart: true,
-      ),
-    );
-    final result = await FlutterForegroundTask.startService(
-      serviceId: recordingServiceId,
-      serviceTypes: const [ForegroundServiceTypes.location],
+    final result = await control.startService(
       notificationTitle: notificationTitle,
       notificationText: '0.0 km · 00:00',
       callback: startRecordingCallback,
@@ -596,17 +912,23 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
   void _attach() {
     if (_listening) return;
     _listening = true;
-    FlutterForegroundTask.initCommunicationPort();
-    FlutterForegroundTask.addTaskDataCallback(_onTaskData);
+    control.initCommunicationPort();
+    control.addTaskDataCallback(_onTaskData);
   }
 
   void _detach() {
     if (!_listening) return;
     _listening = false;
-    FlutterForegroundTask.removeTaskDataCallback(_onTaskData);
+    control.removeTaskDataCallback(_onTaskData);
   }
 
-  void _command(String command) => _sendToTask(<String, Object?>{
+  // The plugin hands a command only to the Dart task that exists at that
+  // instant, and drops it without an error while the native service is dead
+  // or its replacement task isolate is not up yet. There is no durable replay
+  // within this architecture: halt()'s service-stop fallback covers a native
+  // service that is still alive, but commands sent into that window — pause
+  // and resume among them — remain lost.
+  void _command(String command) => control.sendDataToTask(<String, Object?>{
     recordingMessageKind: recordingCommandMessage,
     recordingCommandKey: command,
   });
@@ -617,7 +939,15 @@ final class ForegroundTaskRecordingService extends BaseRecordingService {
       case recordingSnapshotMessage:
         publish(RecordingSnapshot.fromMap(data));
       case recordingStoppedMessage:
-        if (_stopped?.isCompleted == false) _stopped!.complete();
+        final shutdown = _unresolvedShutdown;
+        if (shutdown != null &&
+            !shutdown.terminal.isCompleted &&
+            shutdown.accepts(
+              data[recordingRideIdKey],
+              data[recordingGenerationKey],
+            )) {
+          shutdown.terminal.complete();
+        }
     }
   }
 }

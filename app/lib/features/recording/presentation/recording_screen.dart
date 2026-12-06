@@ -1612,6 +1612,8 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
   }
 
   Future<void> _stopOnce() async {
+    final l10n = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
     final controller = ref.read(recordingControllerProvider.notifier);
     final state = ref.read(recordingControllerProvider);
     final snapshot = state.snapshot;
@@ -1621,16 +1623,21 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
     final resumable = !state.isPaused;
     if (resumable) await controller.pause();
     if (!mounted) return;
-    await _finishRecording(
-      rideId: snapshot.rideId,
-      routeId: state.followedRouteId,
-      startedAt: snapshot.startedAt,
-      stats: _liveStats(snapshot),
-      take: controller.halt,
-      onContinue: () async {
-        if (resumable) await controller.resume();
-      },
-    );
+    try {
+      await _finishRecording(
+        rideId: snapshot.rideId,
+        routeId: state.followedRouteId,
+        startedAt: snapshot.startedAt,
+        stats: _liveStats(snapshot),
+        take: controller.halt,
+        onContinue: () async {
+          if (resumable) await controller.resume();
+        },
+      );
+    } on RecordingException catch (error) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text(error.describe(l10n))));
+    }
   }
 
   /// Names the recording, asks the rider what to do with it, and does it.

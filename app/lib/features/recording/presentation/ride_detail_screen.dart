@@ -435,6 +435,7 @@ class _RideDetailScreenState extends ConsumerState<RideDetailScreen>
   /// sent somewhere, because continuing it means sending it again.
   Future<void> _continue(Ride ride) async {
     final l10n = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
     final router = GoRouter.of(context);
     final controller = ref.read(recordingControllerProvider.notifier);
     final running = await ref.read(recordingServiceProvider).isRunning;
@@ -444,9 +445,15 @@ class _RideDetailScreenState extends ConsumerState<RideDetailScreen>
       return;
     }
     if (running) {
-      await controller.stop(
-        rideName: l10n.recordingRideName(formatDate(l10n, DateTime.now())),
-      );
+      try {
+        await controller.stop(
+          rideName: l10n.recordingRideName(formatDate(l10n, DateTime.now())),
+        );
+      } on RecordingException catch (error) {
+        if (!mounted) return;
+        messenger.showSnackBar(SnackBar(content: Text(error.describe(l10n))));
+        return;
+      }
     }
     await controller.continueRide(
       ride,

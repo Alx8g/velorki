@@ -41,12 +41,12 @@ Ride _ride({
 void main() {
   group('RidePause', () {
     test('a pause that is still open has no length yet', () {
-      expect(RidePause(startedAt: _start).duration, Duration.zero);
-      expect(RidePause(startedAt: _start).endedAt, isNull);
+      expect(RidePause.manual(startedAt: _start).duration, Duration.zero);
+      expect(RidePause.manual(startedAt: _start).endedAt, isNull);
     });
 
     test('a closed pause lasts from its start to its end', () {
-      final pause = RidePause(
+      final pause = RidePause.manual(
         startedAt: _start,
         endedAt: _start.add(const Duration(minutes: 4, seconds: 30)),
       );
@@ -55,7 +55,7 @@ void main() {
     });
 
     test('ending an open pause keeps the start it had', () {
-      final open = RidePause(startedAt: _start);
+      final open = RidePause.manual(startedAt: _start);
 
       final closed = open.ending(_start.add(const Duration(minutes: 2)));
 
@@ -65,8 +65,112 @@ void main() {
       expect(open.endedAt, isNull);
     });
 
+    test('a closed manual pause is a statistics break however short it is', () {
+      final end = _start.add(const Duration(seconds: 4));
+
+      expect(
+        RidePause.manual(startedAt: _start, endedAt: end).asStatsBreak,
+        StatsBreak(startedAt: _start, endedAt: end),
+      );
+      expect(RidePause.manual(startedAt: _start).asStatsBreak, isNull);
+    });
+
+    test('a zero-length manual pause still cuts the final statistics', () {
+      final at = _start.add(const Duration(seconds: 1));
+      final pause = RidePause.manual(startedAt: at, endedAt: at);
+      final track = <TrackPoint>[
+        for (var i = 0; i < 3; i++)
+          TrackPoint(
+            LatLng(48 + i * 10 / 111194.9266, 11),
+            time: _start.add(Duration(seconds: i * 2)),
+          ),
+      ];
+
+      expect(
+        pause.asStatsBreak,
+        StatsBreak(
+          startedAt: at,
+          endedAt: at.add(const Duration(microseconds: 1)),
+        ),
+      );
+      expect(
+        computeRideStats(track, breaks: statsBreaksOf([pause])).distanceM,
+        closeTo(10, 0.1),
+        reason: 'the leg into the pause boundary was not ridden',
+      );
+      expect(computeRideStats(track).distanceM, closeTo(20, 0.1));
+    });
+
+    test('a zero-length pause exactly on a fix cuts the forward leg', () {
+      final at = _start.add(const Duration(seconds: 1));
+      final pause = RidePause.manual(startedAt: at, endedAt: at);
+      final track = <TrackPoint>[
+        for (var i = 0; i < 3; i++)
+          TrackPoint(
+            LatLng(48 + i * 10 / 111194.9266, 11),
+            time: at.add(Duration(seconds: i - 1)),
+          ),
+      ];
+
+      final stats = computeRideStats(track, breaks: statsBreaksOf([pause]));
+
+      expect(
+        stats.distanceM,
+        closeTo(10, 0.1),
+        reason:
+            'the exact-boundary collateral is the forward leg, matching the '
+            'segment the live recorder suppresses',
+      );
+      expect(stats.movingTime, const Duration(seconds: 1));
+      expect(computeRideStats(track).distanceM, closeTo(20, 0.1));
+    });
+
+    test(
+      'an automatic pause is not a break in a track that kept listening',
+      () {
+        final end = _start.add(const Duration(seconds: 4));
+
+        expect(
+          RidePause.automatic(startedAt: _start, endedAt: end).asStatsBreak,
+          isNull,
+        );
+        expect(
+          RidePause.seam(startedAt: _start, endedAt: end).asStatsBreak,
+          StatsBreak(startedAt: _start, endedAt: end),
+        );
+      },
+    );
+
+    test('a new manual pause writes its provenance explicitly', () {
+      final end = _start.add(const Duration(seconds: 4));
+      final pause = RidePause.manual(startedAt: _start, endedAt: end);
+
+      expect(pause.toJson()['automatic'], isFalse);
+      expect(pause.asStatsBreak, StatsBreak(startedAt: _start, endedAt: end));
+      expect(RidePause.fromJson(pause.toJson()), pause);
+    });
+
+    test('a legacy pause without provenance keeps the legacy statistics', () {
+      final end = _start.add(const Duration(seconds: 4));
+      final legacy = RidePause.fromJson(<String, Object?>{
+        'start': _start.toIso8601String(),
+        'end': end.toIso8601String(),
+      });
+      final track = _track(4);
+      final unbroken = computeRideStats(track);
+
+      expect(legacy.automatic, isNull);
+      expect(legacy.asStatsBreak, isNull);
+      expect(legacy.toJson().containsKey('automatic'), isFalse);
+      expect(
+        computeRideStats(track, breaks: statsBreaksOf([legacy])),
+        unbroken,
+        reason: 'upgrading must not turn old pauses into breaks retroactively',
+      );
+    });
+
     test('a closed pause survives the pauses column', () {
-      final pause = RidePause(
+      final pause = RidePause.automatic(
         startedAt: _start,
         endedAt: _start.add(const Duration(minutes: 2)),
       );
@@ -75,14 +179,14 @@ void main() {
     });
 
     test('an open pause is written without an end', () {
-      final json = RidePause(startedAt: _start).toJson();
+      final json = RidePause.manual(startedAt: _start).toJson();
 
       expect(json.containsKey('end'), isFalse);
       expect(RidePause.fromJson(json).endedAt, isNull);
     });
 
     test('times are written and read back as UTC', () {
-      final pause = RidePause(startedAt: _start.toLocal());
+      final pause = RidePause.manual(startedAt: _start.toLocal());
 
       expect(pause.toJson()['start'], '2026-09-12T10:00:00.000Z');
       expect(RidePause.fromJson(pause.toJson()).startedAt.isUtc, isTrue);
@@ -103,17 +207,17 @@ void main() {
 
     test('two pauses over the same interval are the same pause', () {
       final end = _start.add(const Duration(minutes: 2));
-      final pause = RidePause(startedAt: _start, endedAt: end);
-      final same = RidePause(startedAt: _start, endedAt: end);
+      final pause = RidePause.manual(startedAt: _start, endedAt: end);
+      final same = RidePause.manual(startedAt: _start, endedAt: end);
 
       expect(pause, same);
       expect(pause.hashCode, same.hashCode);
-      expect(pause, isNot(RidePause(startedAt: _start)));
+      expect(pause, isNot(RidePause.manual(startedAt: _start)));
     });
 
     test('toString names both ends of the pause', () {
       expect(
-        RidePause(startedAt: _start).toString(),
+        RidePause.manual(startedAt: _start).toString(),
         'RidePause(2026-09-12 10:00:00.000Z → null)',
       );
     });
@@ -122,14 +226,40 @@ void main() {
   group('encodeRidePauses / decodeRidePauses', () {
     test('a list of pauses survives the column', () {
       final pauses = <RidePause>[
-        RidePause(
+        RidePause.manual(
           startedAt: _start,
           endedAt: _start.add(const Duration(minutes: 2)),
         ),
-        RidePause(startedAt: _start.add(const Duration(minutes: 10))),
+        RidePause.manual(startedAt: _start.add(const Duration(minutes: 10))),
       ];
 
       expect(decodeRidePauses(encodeRidePauses(pauses)), pauses);
+    });
+
+    test('every provenance state survives the column unchanged', () {
+      final pauses = <RidePause>[
+        RidePause.manual(
+          startedAt: _start,
+          endedAt: _start.add(const Duration(minutes: 2)),
+        ),
+        RidePause.automatic(
+          startedAt: _start.add(const Duration(minutes: 3)),
+          endedAt: _start.add(const Duration(minutes: 4)),
+        ),
+        RidePause.fromJson(<String, Object?>{
+          'start': _start.add(const Duration(minutes: 5)).toIso8601String(),
+          'end': _start.add(const Duration(minutes: 6)).toIso8601String(),
+        }),
+      ];
+
+      final encoded = encodeRidePauses(pauses);
+      expect(encoded, contains('"automatic":false'));
+      expect(encoded, contains('"automatic":true'));
+      expect(decodeRidePauses(encoded), pauses);
+      expect(
+        decodeRidePauses(encoded)[2].toJson().containsKey('automatic'),
+        isFalse,
+      );
     });
 
     test('an empty list is written as an empty array', () {
@@ -309,7 +439,9 @@ void main() {
     });
 
     test('copyWith with nothing to replace keeps every field', () {
-      final ride = _ride(pauses: <RidePause>[RidePause(startedAt: _start)]);
+      final ride = _ride(
+        pauses: <RidePause>[RidePause.manual(startedAt: _start)],
+      );
 
       final copy = ride.copyWith();
 

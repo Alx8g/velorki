@@ -261,6 +261,30 @@ void main() {
       expect(accumulator.lastMovingAt, DateTime.utc(2026, 9, 12, 10, 0, 1));
     });
 
+    test('endSegment makes the next fix a break however short it is', () {
+      final accumulator = RideStatsAccumulator()
+        ..add(_point(0))
+        ..add(_point(1));
+      accumulator.endSegment();
+
+      expect(accumulator.add(_point(2)), isTrue);
+      expect(accumulator.stats.distanceM, closeTo(stepMeters, 0.01));
+      expect(accumulator.stats.movingTime, const Duration(seconds: 1));
+
+      expect(accumulator.add(_point(3)), isTrue);
+      expect(accumulator.stats.distanceM, closeTo(2 * stepMeters, 0.01));
+      expect(accumulator.stats.movingTime, const Duration(seconds: 2));
+    });
+
+    test('endSegment before the first fix does not drop the first leg', () {
+      final accumulator = RideStatsAccumulator()..endSegment();
+
+      expect(accumulator.add(_point(0)), isTrue);
+      expect(accumulator.add(_point(1)), isTrue);
+      expect(accumulator.stats.distanceM, closeTo(stepMeters, 0.01));
+      expect(accumulator.stats.movingTime, const Duration(seconds: 1));
+    });
+
     test('rejects a fix without changing anything', () {
       final accumulator = RideStatsAccumulator()..add(_point(0));
       final accepted = accumulator.add(

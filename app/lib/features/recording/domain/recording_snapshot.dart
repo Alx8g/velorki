@@ -33,8 +33,15 @@ const String recordingMessageKind = 'kind';
 /// A [RecordingSnapshot] travelling from the recorder to the UI.
 const String recordingSnapshotMessage = 'snapshot';
 
-/// The recorder's acknowledgement that it has stopped and closed the journal.
+/// The recorder's terminal signal: the engine has stopped, the journal is
+/// closed and the final state write has landed.
 const String recordingStoppedMessage = 'stopped';
+
+/// Key of the recording id a terminal signal belongs to.
+const String recordingRideIdKey = 'rideId';
+
+/// Key of the service generation a terminal signal belongs to.
+const String recordingGenerationKey = 'serviceGeneration';
 
 /// A command travelling from the UI to the recorder.
 const String recordingCommandMessage = 'command';
@@ -147,7 +154,7 @@ class RecordingSnapshot {
     final lat = map['lat'] as num?;
     final lon = map['lon'] as num?;
     return RecordingSnapshot(
-      rideId: map['rideId'] as String? ?? '',
+      rideId: map[recordingRideIdKey] as String? ?? '',
       status: RecordingStatus.fromName(map['status'] as String?),
       startedAt: DateTime.fromMillisecondsSinceEpoch(
         (map['startedAt'] as num? ?? 0).toInt(),
@@ -263,7 +270,7 @@ class RecordingSnapshot {
 
   /// This snapshot as a plain map, for `FlutterForegroundTask.sendDataToMain`.
   Map<String, Object?> toMap() => <String, Object?>{
-    'rideId': rideId,
+    recordingRideIdKey: rideId,
     'status': status.name,
     'startedAt': startedAt.toUtc().millisecondsSinceEpoch,
     'autoPaused': autoPaused,

@@ -324,6 +324,7 @@
   "recordingRecoveryFinish": "Beenden",
   "recordingRecoveryDiscard": "Verwerfen",
   "recordingFailed": "Aufzeichnung konnte nicht gestartet werden: {message}",
+  "recordingStopUnconfirmed": "Der Aufzeichnungsdienst hat den Stopp nicht bestätigt. Die Aufzeichnung ist noch da. Versuche es erneut.",
   "recordingNothingRecorded": "Es wurde nichts aufgezeichnet.",
   "recordingRideName": "Fahrt {date}",
   "rideTimeMorning": "Morgen",

@@ -224,6 +224,7 @@ class RideStatsAccumulator {
   DateTime? _lastTime;
   DateTime? _lastMovingAt;
   double? _elevationAnchor;
+  bool _breakBeforeNext = false;
   int _heartRateSum = 0;
   int _heartRateCount = 0;
   int _maxHeartRate = 0;
@@ -271,6 +272,15 @@ class RideStatsAccumulator {
   /// How many fixes were accepted.
   int get pointCount => _pointCount;
 
+  /// Ends the ridden segment before the next accepted fix.
+  ///
+  /// The recorder calls this when a manual pause begins: however short the
+  /// pause turns out to be, the straight line across it is not distance ridden.
+  void endSegment() {
+    if (_last != null) _breakBeforeNext = true;
+    _lastSegmentSpeedMps = 0;
+  }
+
   /// Folds [point] in.
   ///
   /// Returns `false` when the fix was rejected — a duplicate or out-of-order
@@ -302,7 +312,10 @@ class RideStatsAccumulator {
       if (meters / seconds > maxSpeedLimitMps) return false;
     }
 
-    if (delta == null || delta > pauseGap || _spansBreak(from, to)) {
+    if (_breakBeforeNext ||
+        delta == null ||
+        delta > pauseGap ||
+        _spansBreak(from, to)) {
       // A break: the straight line across it is not a ridden distance, and the
       // height difference across it is not a climb.
       _lastSegmentSpeedMps = 0;
@@ -325,6 +338,7 @@ class RideStatsAccumulator {
       _accumulateElevation(point.ele);
     }
 
+    _breakBeforeNext = false;
     _last = point;
     _pointCount++;
     if (to != null) {

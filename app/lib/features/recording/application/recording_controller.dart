@@ -153,12 +153,13 @@ class RecordingController extends Notifier<RecordingUiState> {
     state = state.copyWith(busy: true);
     _listening = false;
     try {
-      return await _service.stop(rideName: rideName);
-    } finally {
-      // Whatever the recorder answered, the ride is over for the screen:
-      // a live panel that cannot be left is worse than a lost snapshot. The
-      // route choice outlives the ride.
+      final ride = await _service.stop(rideName: rideName);
       state = _afterRide();
+      return ride;
+    } on Object {
+      state = state.copyWith(busy: false);
+      _listening = true;
+      rethrow;
     }
   }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:logging/logging.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
 import '../../map/data/position_provider.dart';
@@ -10,6 +11,8 @@ import '../domain/recording_snapshot.dart';
 import 'recording_engine.dart';
 import 'recording_journal.dart';
 import 'recording_positions.dart';
+
+final Logger _log = Logger('velorki.recording');
 
 /// Entry point of the Android foreground service isolate.
 ///
@@ -109,6 +112,12 @@ class RecordingTaskHandler extends TaskHandler {
   final DateTime Function() _clock;
 
   RecordingEngine? _engine;
+  RecordingEngine? _startingEngine;
+  Future<void>? _starting;
+  final List<Object> _commandsBeforeStart = <Object>[];
+  bool _stopQueued = false;
+  bool _stopReceived = false;
+  Future<void>? _stopping;
   StreamSubscription<RecordingSnapshot>? _snapshots;
   final StreamController<DateTime> _ticks =
       StreamController<DateTime>.broadcast();
@@ -132,7 +141,15 @@ class RecordingTaskHandler extends TaskHandler {
   static const Duration notificationInterval = Duration(seconds: 5);
 
   @override
-  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) {
+    final starting = _start();
+    _starting = starting;
+    return starting.whenComplete(() {
+      if (identical(_starting, starting)) _starting = null;
+    });
+  }
+
+  Future<void> _start() async {
     final store = await _openStore();
     final state = await store.readState();
     if (state == null) {
@@ -142,13 +159,17 @@ class RecordingTaskHandler extends TaskHandler {
     }
 
     final existing = await store.readJournal(state.rideId);
-    final journal = store.openJournal(state.rideId);
+    final restarted = state.withInterruptionSeam(
+      lastEvidenceAt: existing.isEmpty ? null : existing.last.time,
+      restartedAt: _clock().toUtc(),
+    );
+    final journal = store.openJournal(restarted.rideId);
     await journal.open();
 
     final engine = RecordingEngine(
       store: store,
       journal: journal,
-      initialState: state,
+      initialState: restarted,
       // The GPS profile travels in the state file: this isolate has no
       // preferences of its own.
       fixes: _fixes(state.precision),
@@ -156,18 +177,31 @@ class RecordingTaskHandler extends TaskHandler {
       clock: _clock,
       sensors: () => _sensors,
     )..seed(existing);
+    // start() subscribes to the fixes before its first state write. Keep the
+    // engine reachable even while it is only half started, so a stop after
+    // that write failed can still cancel those subscriptions and close the
+    // journal instead of orphaning them.
+    _startingEngine = engine;
     _snapshots = engine.snapshots.listen(_onSnapshot);
     await engine.start();
     _engine = engine;
+    _startingEngine = null;
+    // A stop can already be waiting in the port while the first state write
+    // is still in flight. Commands are ordered, so they are replayed rather
+    // than dropped only because the engine did not exist yet.
+    final queued = List<Object>.of(_commandsBeforeStart);
+    _commandsBeforeStart.clear();
+    for (final data in queued) {
+      onReceiveData(data);
+    }
   }
 
   @override
   void onRepeatEvent(DateTime timestamp) => _ticks.add(timestamp);
 
   @override
-  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
-    await _stopEngine();
-  }
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) =>
+      _stopAndSignal();
 
   @override
   void onReceiveData(Object data) {
@@ -177,7 +211,16 @@ class RecordingTaskHandler extends TaskHandler {
       return;
     }
     final command = data[recordingCommandKey];
+    final pauseOrResume =
+        command == recordingCommandPause || command == recordingCommandResume;
+    if (_stopReceived && pauseOrResume) return;
     final engine = _engine;
+    if (engine == null && _starting != null && command != null) {
+      if (_stopQueued && pauseOrResume) return;
+      _commandsBeforeStart.add(data);
+      if (command == recordingCommandStop) _stopQueued = true;
+      return;
+    }
     switch (command) {
       case recordingCommandPause:
         if (engine != null) unawaited(engine.pause());
@@ -186,7 +229,8 @@ class RecordingTaskHandler extends TaskHandler {
       case recordingCommandSync:
         if (engine != null) _send(engine.snapshot);
       case recordingCommandStop:
-        unawaited(_stopAndAcknowledge());
+        _stopReceived = true;
+        unawaited(_stopAndSignal());
       case recordingCommandNotificationLease:
         final ms = data[recordingNotificationLeaseKey];
         _leasedUntil = ms is int && ms > 0
@@ -200,20 +244,39 @@ class RecordingTaskHandler extends TaskHandler {
     host.launchApp();
   }
 
-  Future<void> _stopAndAcknowledge() async {
-    await _stopEngine();
-    host.sendDataToMain(<String, Object?>{
-      recordingMessageKind: recordingStoppedMessage,
-    });
+  /// Stop exactly once. A command stop and the service's own destruction can
+  /// overlap, and the terminal message may only go out after the one engine
+  /// shutdown — journal close and last state write included — has finished.
+  Future<void> _stopAndSignal() => _stopping ??= _stopAndSignalOnce();
+
+  Future<void> _stopAndSignalOnce() async {
+    try {
+      final engine = await _stopEngine();
+      if (engine == null) return;
+      host.sendDataToMain(<String, Object?>{
+        recordingMessageKind: recordingStoppedMessage,
+        recordingRideIdKey: engine.state.rideId,
+        recordingGenerationKey: engine.state.serviceGeneration,
+      });
+    } catch (error, stackTrace) {
+      _log.severe('the recording shutdown failed', error, stackTrace);
+    }
   }
 
-  Future<void> _stopEngine() async {
-    final engine = _engine;
+  Future<RecordingEngine?> _stopEngine() async {
+    final starting = _starting;
+    if (starting != null) await starting.catchError((Object _) {});
+    final engine = _engine ?? _startingEngine;
     _engine = null;
+    _startingEngine = null;
     await _snapshots?.cancel();
     _snapshots = null;
-    await engine?.stop();
-    if (!_ticks.isClosed) await _ticks.close();
+    try {
+      await engine?.stop();
+    } finally {
+      if (!_ticks.isClosed) await _ticks.close();
+    }
+    return engine;
   }
 
   void _onSnapshot(RecordingSnapshot snapshot) {

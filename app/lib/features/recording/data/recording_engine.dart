@@ -35,6 +35,11 @@ class RecordingEngine {
     RideStatsAccumulator? accumulator,
   }) : _state = initialState,
        _clock = clock ?? DateTime.now,
+       _autoPaused =
+           initialState.status == RecordingStatus.paused &&
+           initialState.pauses.isNotEmpty &&
+           initialState.pauses.last.endedAt == null &&
+           initialState.pauses.last.automatic == true,
        // A continued ride carries the seam it was picked up across, so the
        // first fix after the hand-over adds no distance and no moving time.
        _accumulator =
@@ -81,7 +86,7 @@ class RecordingEngine {
   DateTime? _lastMovementAt;
   double _speedMps = 0;
   TrackPoint? _lastPoint;
-  bool _autoPaused = false;
+  bool _autoPaused;
   bool _stopped = false;
 
   /// One snapshot per tick, plus one on every state change.
@@ -118,6 +123,17 @@ class RecordingEngine {
   Future<void> start() async {
     if (_stopped) throw StateError('the recording engine was already stopped');
     _lastMovementAt ??= _clock();
+    // A service restarted inside a manual pause cannot know that pause's end
+    // yet, so the open interval is not among the state's statistics breaks.
+    // Mark it here, after seeding, or the first fix after the eventual resume
+    // would ride a straight line across it.
+    final pause = _state.pauses.isEmpty ? null : _state.pauses.last;
+    if (_state.status == RecordingStatus.paused &&
+        pause != null &&
+        pause.endedAt == null &&
+        pause.automatic == false) {
+      _accumulator.endSegment();
+    }
     // A failing fix stream must not take the recorder down, but it must not
     // vanish either: a ride that records nothing is worse than a crash.
     _fixSubscription = fixes.listen(
@@ -222,11 +238,17 @@ class RecordingEngine {
   }
 
   Future<void> _setPaused() async {
+    final automatic = _autoPaused;
+    if (!automatic) _accumulator.endSegment();
+    final startedAt = _clock().toUtc();
     _state = _state.copyWith(
       status: RecordingStatus.paused,
       pauses: <RidePause>[
         ..._closeLastPause(),
-        RidePause(startedAt: _clock().toUtc()),
+        if (automatic)
+          RidePause.automatic(startedAt: startedAt)
+        else
+          RidePause.manual(startedAt: startedAt),
       ],
     );
     await journal.flush();

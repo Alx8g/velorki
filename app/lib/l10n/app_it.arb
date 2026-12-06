@@ -324,6 +324,7 @@
   "recordingRecoveryFinish": "Termina",
   "recordingRecoveryDiscard": "Scarta",
   "recordingFailed": "Impossibile avviare la registrazione: {message}",
+  "recordingStopUnconfirmed": "Il servizio di registrazione non ha confermato l’arresto. La registrazione è ancora lì. Riprova.",
   "recordingNothingRecorded": "Non è stato registrato nulla.",
   "recordingRideName": "Giro {date}",
   "rideTimeMorning": "del mattino",

@@ -239,12 +239,13 @@ void main() {
           startedAt: DateTime.utc(2026, 9, 12, 10),
           status: RecordingStatus.paused,
           routeId: 'route-7',
+          serviceGeneration: 'generation-1',
           pauses: <RidePause>[
-            RidePause(
+            RidePause.manual(
               startedAt: DateTime.utc(2026, 9, 12, 10, 5),
               endedAt: DateTime.utc(2026, 9, 12, 10, 8),
             ),
-            RidePause(startedAt: DateTime.utc(2026, 9, 12, 10, 20)),
+            RidePause.manual(startedAt: DateTime.utc(2026, 9, 12, 10, 20)),
           ],
         );
         await store.writeState(state);

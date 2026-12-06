@@ -1599,6 +1599,10 @@
       }
     }
   },
+  "recordingStopUnconfirmed": "The recorder did not confirm the stop. The recording is still there. Try again.",
+  "@recordingStopUnconfirmed": {
+    "description": "Snack bar when stopping a ride was not confirmed: the journal and state file were left untouched, so the rider can try again"
+  },
   "recordingNothingRecorded": "Nothing was recorded.",
   "@recordingNothingRecorded": {
     "description": "Snack bar shown when a ride is finished before a single fix arrived"

@@ -324,6 +324,7 @@
   "recordingRecoveryFinish": "Terminar",
   "recordingRecoveryDiscard": "Descartar",
   "recordingFailed": "No se pudo iniciar la grabación: {message}",
+  "recordingStopUnconfirmed": "El servicio de grabación no confirmó la detención. La grabación sigue ahí. Inténtalo de nuevo.",
   "recordingNothingRecorded": "No se grabó nada.",
   "recordingRideName": "Salida {date}",
   "rideTimeMorning": "matinal",
