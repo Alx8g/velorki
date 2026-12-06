@@ -5,6 +5,7 @@ import 'package:velorki_geo/velorki_geo.dart';
 
 import 'loop_request.dart';
 import 'quality.dart';
+import 'spurs.dart';
 
 /// The raw, preference-independent measurements a loop is judged on.
 ///
@@ -21,6 +22,7 @@ class LoopFeatures {
     required this.cyclewayShare,
     required this.busyShare,
     required this.repeatedSegmentRatio,
+    this.reversedStemRatio = 0,
   });
 
   /// Actual route length in metres.
@@ -48,6 +50,17 @@ class LoopFeatures {
   /// A pure out-and-back scores 0.5.
   final double repeatedSegmentRatio;
 
+  /// Unique one-way road length in contiguous mirrored reversals, as a share
+  /// of the route's length. Counted once, not out and back.
+  final double reversedStemRatio;
+
+  /// Repeated length outside the reversed stems. The two measurements use
+  /// different edge identity — repeated geometry is quantised, stems are
+  /// exact-coordinate — so stem ratio is not guaranteed to be a strict subset
+  /// and the subtraction is clamped at zero.
+  double get nonStemRepeatedSegmentRatio =>
+      math.max(0, repeatedSegmentRatio - reversedStemRatio);
+
   /// The feature vector as a map, for charts and debug output.
   Map<String, double> toMap() => <String, double>{
     'lengthM': lengthM,
@@ -58,6 +71,8 @@ class LoopFeatures {
     'cyclewayShare': cyclewayShare,
     'busyShare': busyShare,
     'repeatedSegmentRatio': repeatedSegmentRatio,
+    'reversedStemRatio': reversedStemRatio,
+    'nonStemRepeatedSegmentRatio': nonStemRepeatedSegmentRatio,
   };
 
   @override
@@ -115,23 +130,43 @@ class RouteScorer {
   /// [LoopPrefs.avoidTraffic] is set.
   static const double busyWeight = 2.0;
 
-  /// Weight of the repeated-segment penalty.
+  /// Weight of the non-stem repeated-segment penalty.
   ///
   /// High on purpose, and higher than the length term: among the candidates
   /// that survive [LoopFilter] the least doubled one should win even when it
   /// is a few kilometres further from the target. At this weight a tenth of
-  /// the route ridden twice costs as much as being 27 % off the distance.
+  /// the route ridden twice outside a stem costs as much as being 27 % off
+  /// the distance.
   static const double repeatWeight = 8.0;
+
+  /// Weight of the reversed-stem penalty, the whole cost of a stem rather
+  /// than an addition to the ordinary repeat penalty. Reversed-stem metres are
+  /// removed from the non-stem repeat term, so this weight alone decides the
+  /// ordering. It is 32 because the product ordering is deliberate: at the
+  /// edge of the accepted length band a materially clean loop pays at most
+  /// `3 * 0.25 = 0.75` for length, while a loop with a 3 % dead-end stem pays
+  /// `32 * 0.03 = 0.96` here and therefore ranks worse. The penalty remains
+  /// continuous — a tiny reversal ranks slightly worse, not as a binary
+  /// pass/fail.
+  static const double reversedStemWeight = 32.0;
 
   /// Decimal places used to hash a coordinate when detecting repeats.
   /// Four places is about 11 m, one OSM node's worth of jitter.
   static const int repeatPrecision = 4;
 
   /// Measures [result] against a [targetM] metre target.
-  LoopFeatures features(RouteResult result, {required double targetM}) {
+  ///
+  /// [reversedStems] is the same measurement precomputed for [result], for a
+  /// caller such as the planner that already needed it for [LoopQuality].
+  LoopFeatures features(
+    RouteResult result, {
+    required double targetM,
+    ReversedStems? reversedStems,
+  }) {
     final stats = result.surfaceStats;
     final lengthM = result.lengthM;
     final km = lengthM / 1000;
+    final stems = reversedStems ?? ReversedStems.of(result.positions);
     return LoopFeatures(
       lengthM: lengthM,
       targetM: targetM,
@@ -141,12 +176,18 @@ class RouteScorer {
       cyclewayShare: stats.cyclewayShare,
       busyShare: stats.busyShare,
       repeatedSegmentRatio: repeatedSegmentRatio(result.positions),
+      reversedStemRatio: stems.share,
     );
   }
 
   /// Scores [result] against a [targetM] metre target.
-  LoopScore score(RouteResult result, {required double targetM}) =>
-      scoreFeatures(features(result, targetM: targetM));
+  LoopScore score(
+    RouteResult result, {
+    required double targetM,
+    ReversedStems? reversedStems,
+  }) => scoreFeatures(
+    features(result, targetM: targetM, reversedStems: reversedStems),
+  );
 
   /// Scores an already measured [LoopFeatures].
   LoopScore scoreFeatures(LoopFeatures f) {
@@ -156,7 +197,8 @@ class RouteScorer {
       'surface': surfaceWeight * surfaceTerm(f.unpavedShare),
       'cycleway': -cyclewayWeight * f.cyclewayShare,
       'busy': (prefs.avoidTraffic ? busyWeight * 2 : busyWeight) * f.busyShare,
-      'repeated': repeatWeight * f.repeatedSegmentRatio,
+      'nonStemRepeated': repeatWeight * f.nonStemRepeatedSegmentRatio,
+      'reversedStem': reversedStemWeight * f.reversedStemRatio,
     };
     var total = 0.0;
     for (final v in contributions.values) {

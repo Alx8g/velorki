@@ -305,6 +305,8 @@ void main() {
         'cyclewayShare',
         'busyShare',
         'repeatedSegmentRatio',
+        'reversedStemRatio',
+        'nonStemRepeatedSegmentRatio',
       ]),
     );
     expect(map['lengthM'], 44000);
@@ -317,7 +319,8 @@ void main() {
         'surface',
         'cycleway',
         'busy',
-        'repeated',
+        'nonStemRepeated',
+        'reversedStem',
       ]),
     );
     var sum = 0.0;
@@ -354,6 +357,7 @@ void main() {
         cyclewayShare: 0,
         busyShare: 0,
         repeatedSegmentRatio: 0.098,
+        reversedStemRatio: 0.098,
       ),
     );
     final ring = scorer.scoreFeatures(
@@ -370,5 +374,72 @@ void main() {
     );
     expect(ring.total, lessThan(spur.total));
     expect(RouteScorer.repeatWeight, greaterThan(RouteScorer.lengthWeight));
+  });
+
+  group('repeat and stem scoring', () {
+    LoopFeatures features({
+      double lengthError = 0,
+      double repeatedSegmentRatio = 0,
+      double reversedStemRatio = 0,
+    }) => LoopFeatures(
+      lengthM: 30000,
+      targetM: 30000,
+      lengthError: lengthError,
+      ascentPerKm: 0,
+      unpavedShare: 0,
+      cyclewayShare: 0,
+      busyShare: 0,
+      repeatedSegmentRatio: repeatedSegmentRatio,
+      reversedStemRatio: reversedStemRatio,
+    );
+
+    test('stem metres are not charged again as ordinary repeats', () {
+      const scorer = RouteScorer(LoopPrefs());
+      final score = scorer.scoreFeatures(
+        features(repeatedSegmentRatio: 0.1, reversedStemRatio: 0.04),
+      );
+
+      expect(score.features.nonStemRepeatedSegmentRatio, closeTo(0.06, 1e-12));
+      expect(
+        score.contributions['nonStemRepeated'],
+        closeTo(RouteScorer.repeatWeight * 0.06, 1e-12),
+      );
+      expect(
+        score.contributions['reversedStem'],
+        closeTo(RouteScorer.reversedStemWeight * 0.04, 1e-12),
+      );
+      expect(score.contributions.containsKey('repeated'), isFalse);
+    });
+
+    test('the non-stem repeat subtraction clamps at zero', () {
+      const scorer = RouteScorer(LoopPrefs());
+      final score = scorer.scoreFeatures(
+        features(repeatedSegmentRatio: 0.03, reversedStemRatio: 0.04),
+      );
+
+      expect(score.features.nonStemRepeatedSegmentRatio, 0);
+      expect(score.contributions['nonStemRepeated'], 0);
+    });
+
+    test('a 3 % dead-end stem ranks worse than a clean loop at the edge of '
+        'the length band', () {
+      const scorer = RouteScorer(LoopPrefs());
+      final spurred = scorer.scoreFeatures(
+        features(repeatedSegmentRatio: 0.03, reversedStemRatio: 0.03),
+      );
+      final edgeOfBand = scorer.scoreFeatures(
+        features(lengthError: loopMaxLengthError),
+      );
+
+      expect(
+        spurred.contributions['reversedStem'],
+        closeTo(RouteScorer.reversedStemWeight * 0.03, 1e-12),
+      );
+      expect(
+        edgeOfBand.contributions['lengthError'],
+        closeTo(RouteScorer.lengthWeight * loopMaxLengthError, 1e-12),
+      );
+      expect(spurred.total, greaterThan(edgeOfBand.total));
+    });
   });
 }

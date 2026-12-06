@@ -11,6 +11,27 @@ const start = LatLng(48.137213, 11.575612);
 const lake = LatLng(48.0850, 11.2830);
 const request = LoopRequest(start: start, targetM: 40000);
 
+/// A rectangular loop of roughly four times [sideM].
+List<LatLng> rectangularLoop(LatLng southWest, {double sideM = 2000}) {
+  final north = destinationPoint(southWest, 0, sideM);
+  final northEast = destinationPoint(north, 90, sideM);
+  final east = destinationPoint(southWest, 90, sideM);
+  return <LatLng>[southWest, north, northEast, east, southWest];
+}
+
+/// [rectangularLoop] with a dead-end stem ridden out and back first.
+List<LatLng> loopWithSpur(LatLng southWest, double stemM) {
+  final middle = destinationPoint(southWest, 90, stemM / 2);
+  final end = destinationPoint(southWest, 90, stemM);
+  return <LatLng>[
+    southWest,
+    middle,
+    end,
+    middle,
+    ...rectangularLoop(southWest),
+  ];
+}
+
 void main() {
   group('plan', () {
     test('returns at most three candidates, best first', () async {
@@ -307,6 +328,45 @@ void main() {
       expect(found.every((c) => !c.farFromTarget), isTrue);
       expect(found.single.result.lengthM, closeTo(30000, 1));
     });
+
+    test(
+      'a spurred at-target loop does not hide a clean held fallback',
+      () async {
+        final spurred = loopWithSpur(start, 800);
+        final targetM = polylineLengthMeters(spurred);
+        final backend = FakeRoutingBackend(
+          geometryFor: (q) => (q.roundTripDirectionDeg ?? 0) == 0
+              ? spurred
+              : rectangularLoop(start, sideM: 1000),
+        );
+        final planner = LoopPlanner(
+          backend: backend,
+          strategies: const [RoundtripStrategy(directions: 2)],
+          concurrency: 1,
+          maxRetries: 0,
+        );
+
+        final found = await planner.plan(
+          LoopRequest(start: start, targetM: targetM),
+        );
+
+        expect(found, hasLength(2));
+        final fallback = found.singleWhere((c) => c.farFromTarget);
+        final atTarget = found.singleWhere((c) => !c.farFromTarget);
+        expect(isMaterialReversedStem(fallback.quality.reversedStems), isFalse);
+        expect(isMaterialReversedStem(atTarget.quality.reversedStems), isTrue);
+        expect(
+          found.first,
+          same(fallback),
+          reason: 'the scorer arbitrates once both are visible',
+        );
+        expect(
+          backend.seen,
+          hasLength(2),
+          reason: 'showing the fallback is cost-neutral',
+        );
+      },
+    );
   });
 
   group('a strategy that throws', () {
@@ -420,6 +480,130 @@ void main() {
       expect(await planner.planStream(request).toList(), hasLength(8));
       expect(backend.seen, hasLength(8));
     });
+
+    test('a tiny reversal is scored but still counts towards enough', () async {
+      final backend = FakeRoutingBackend(
+        geometryFor: (_) => loopWithSpur(start, 100),
+      );
+      final planner = LoopPlanner(
+        backend: backend,
+        strategies: const [RoundtripStrategy(directions: 4)],
+        concurrency: 1,
+        maxCandidates: 4,
+        topN: 4,
+        enough: 1,
+      );
+
+      final found = await planner
+          .planStream(const LoopRequest(start: start, targetM: 9000))
+          .toList();
+
+      expect(found, hasLength(1));
+      expect(found.single.quality.reversedStems.stemM, closeTo(100, 1));
+      expect(
+        isMaterialReversedStem(found.single.quality.reversedStems),
+        isFalse,
+      );
+      expect(
+        found.single.score.contributions['reversedStem'],
+        greaterThan(0),
+        reason: 'continuous scoring still penalises the small exact reversal',
+      );
+      expect(backend.seen, hasLength(1));
+    });
+
+    test('a material reversal does not count towards enough and earns no '
+        'spur retry', () async {
+      final backend = FakeRoutingBackend(
+        geometryFor: (q) => (q.roundTripDirectionDeg ?? 0) == 0
+            ? loopWithSpur(start, 500)
+            : rectangularLoop(start),
+      );
+      final planner = LoopPlanner(
+        backend: backend,
+        strategies: const [RoundtripStrategy(directions: 4)],
+        concurrency: 1,
+        maxCandidates: 4,
+        topN: 4,
+        enough: 1,
+      );
+
+      final found = await planner
+          .planStream(const LoopRequest(start: start, targetM: 9000))
+          .toList();
+
+      expect(found, hasLength(2));
+      expect(isMaterialReversedStem(found.first.quality.reversedStems), isTrue);
+      expect(isMaterialReversedStem(found.last.quality.reversedStems), isFalse);
+      expect(
+        backend.seen.map((q) => q.roundTripDirectionDeg),
+        containsAllInOrder(<double>[0, 90]),
+      );
+      expect(
+        backend.seen,
+        hasLength(2),
+        reason: 'the material spur is visible but does not rotate the search',
+      );
+    });
+
+    test(
+      'a material reversal queues no retry even when everything runs',
+      () async {
+        final backend = FakeRoutingBackend(
+          geometryFor: (q) => (q.roundTripDirectionDeg ?? 0) == 0
+              ? loopWithSpur(start, 500)
+              : rectangularLoop(start),
+        );
+        final planner = LoopPlanner(
+          backend: backend,
+          strategies: const [RoundtripStrategy(directions: 4)],
+          concurrency: 1,
+          maxCandidates: 4,
+          topN: 4,
+        );
+
+        final found = await planner
+            .planStream(const LoopRequest(start: start, targetM: 9000))
+            .toList();
+
+        expect(found, hasLength(4));
+        expect(
+          backend.seen.map((q) => q.roundTripDirectionDeg),
+          containsAllInOrder(<double>[0, 90, 180, 270]),
+        );
+        expect(backend.seen, hasLength(4));
+      },
+    );
+
+    test(
+      'allowSameWayBack does not suppress enough because of a reversal',
+      () async {
+        final backend = FakeRoutingBackend(
+          geometryFor: (_) => loopWithSpur(start, 500),
+        );
+        final planner = LoopPlanner(
+          backend: backend,
+          strategies: const [
+            RoundtripStrategy(directions: 4, allowSameWayBack: true),
+          ],
+          concurrency: 1,
+          maxCandidates: 4,
+          topN: 4,
+          enough: 1,
+        );
+
+        final found = await planner
+            .planStream(const LoopRequest(start: start, targetM: 9000))
+            .toList();
+
+        expect(found, hasLength(1));
+        expect(
+          isMaterialReversedStem(found.single.quality.reversedStems),
+          isTrue,
+        );
+        expect(backend.seen, hasLength(1));
+      },
+    );
 
     test('loops at the wrong distance do not count towards it', () async {
       // Every second direction comes back three times too long: held back

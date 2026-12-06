@@ -28,6 +28,7 @@ class FakeRoutingBackend implements RoutingBackend {
     this.pointsPerRoute = 24,
     this.offRoadM = 0,
     this.offRoadMFor,
+    this.geometryFor,
   });
 
   /// The length the invented route should have; defaults to the round-trip
@@ -60,6 +61,10 @@ class FakeRoutingBackend implements RoutingBackend {
 
   /// [offRoadM] per query, for a backend whose sea is only in one direction.
   final double Function(RouteQuery query)? offRoadMFor;
+
+  /// Exact geometry to use for a query, for tests of repeated and reversed
+  /// shapes. When present its measured length replaces [lengthFor].
+  final List<LatLng> Function(RouteQuery query)? geometryFor;
 
   /// Every query the backend was asked, in call order.
   final List<RouteQuery> seen = <RouteQuery>[];
@@ -102,10 +107,15 @@ class FakeRoutingBackend implements RoutingBackend {
   /// Builds the invented [RouteResult] for [q]. Public so tests can build a
   /// result without going through [route].
   RouteResult synthesize(RouteQuery q) {
-    final length = lengthFor?.call(q) ?? _defaultLength(q);
+    final exact = geometryFor?.call(q);
+    final length = exact != null
+        ? polylineLengthMeters(exact)
+        : lengthFor?.call(q) ?? _defaultLength(q);
     final tags = wayTagsFor?.call(q) ?? 'highway=residential surface=asphalt';
     final offRoad = offRoadMFor?.call(q) ?? offRoadM;
-    final geometry = _geometry(q, length);
+    final geometry = exact != null
+        ? <TrackPoint>[for (final p in exact) TrackPoint(p, ele: 500)]
+        : _geometry(q, length);
     final ascent = ascentPerKm * length / 1000;
     return RouteResult(
       geometry: geometry,

@@ -20,6 +20,7 @@ class FakeLoopBackend implements RoutingBackend {
     this.failureKind = RoutingErrorKind.noRoute,
     this.delay = Duration.zero,
     this.pointsPerRoute = 12,
+    this.geometryFor,
   });
 
   /// The length the invented route should have. Defaults to the length the
@@ -43,6 +44,10 @@ class FakeLoopBackend implements RoutingBackend {
 
   /// How many geometry points a route gets.
   final int pointsPerRoute;
+
+  /// Exact geometry to use for a query, for tests of repeated and reversed
+  /// shapes. When present its measured length replaces [lengthFor].
+  final List<LatLng> Function(RouteQuery query)? geometryFor;
 
   /// Every query that arrived, in order.
   final List<RouteQuery> queries = <RouteQuery>[];
@@ -86,16 +91,21 @@ class FakeLoopBackend implements RoutingBackend {
 
   /// Builds the invented result for [q], without going through [route].
   RouteResult synthesize(RouteQuery q) {
-    final length = lengthFor?.call(q) ?? _defaultLength(q);
+    final exact = geometryFor?.call(q);
+    final length = exact != null
+        ? polylineLengthMeters(exact)
+        : lengthFor?.call(q) ?? _defaultLength(q);
     final tags = wayTagsFor?.call(q) ?? 'highway=residential surface=asphalt';
     final radius = length / (2 * math.pi);
-    final geometry = <TrackPoint>[
-      for (var i = 0; i <= pointsPerRoute; i++)
-        TrackPoint(
-          destinationPoint(q.start, i * 360.0 / pointsPerRoute, radius),
-          ele: 500 + 10 * math.sin(i * 2 * math.pi / pointsPerRoute),
-        ),
-    ];
+    final geometry = exact != null
+        ? <TrackPoint>[for (final p in exact) TrackPoint(p, ele: 500)]
+        : <TrackPoint>[
+            for (var i = 0; i <= pointsPerRoute; i++)
+              TrackPoint(
+                destinationPoint(q.start, i * 360.0 / pointsPerRoute, radius),
+                ele: 500 + 10 * math.sin(i * 2 * math.pi / pointsPerRoute),
+              ),
+          ];
     final ascent = ascentPerKm * length / 1000;
     return RouteResult(
       geometry: geometry,

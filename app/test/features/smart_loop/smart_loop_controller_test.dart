@@ -113,6 +113,132 @@ void main() {
       }
     });
 
+    test(
+      'material spurs stay visible but do not end the search or rotate it',
+      () async {
+        final spurred = _loopWithSpur(_start, 500);
+        final clean = _rectangularLoop(_start);
+        final backend = FakeLoopBackend(
+          geometryFor: (q) =>
+              (q.roundTripDirectionDeg ?? 0) <= 90 ? spurred : clean,
+        );
+        final container = _container(backend);
+
+        await container
+            .read(smartLoopControllerProvider.notifier)
+            .search(const LoopRequest(start: _start, targetM: 9000));
+
+        final state = container.read(smartLoopControllerProvider);
+        expect(state.running, isFalse);
+        expect(
+          state.candidates.where(
+            (c) => isMaterialReversedStem(c.quality.reversedStems),
+          ),
+          hasLength(3),
+          reason: 'the first three arrivals remain visible and ranked',
+        );
+        expect(
+          state.candidates.where(
+            (c) => !isMaterialReversedStem(c.quality.reversedStems),
+          ),
+          hasLength(greaterThanOrEqualTo(smartLoopEnough)),
+        );
+        expect(
+          isMaterialReversedStem(state.current!.quality.reversedStems),
+          isFalse,
+          reason: 'the clean loops outrank the spurred ones',
+        );
+        expect(
+          backend.queries.map((q) => q.roundTripDirectionDeg),
+          containsAll(<double>[135, 180, 225]),
+          reason: 'material spurs must not count towards smartLoopEnough',
+        );
+        expect(
+          backend.queries,
+          hasLength(lessThanOrEqualTo(smartLoopDirections)),
+        );
+        expect(
+          backend.queries.every(
+            (q) => (q.roundTripDirectionDeg ?? 0) % 45 == 0,
+          ),
+          isTrue,
+          reason: 'a spur alone never buys a rotated retry',
+        );
+      },
+    );
+
+    test(
+      'a spurred at-target loop does not hide a clean wrong-length one',
+      () async {
+        final spurred = _loopWithSpur(_start, 800);
+        final targetM = polylineLengthMeters(spurred);
+        final backend = FakeLoopBackend(
+          geometryFor: (q) => (q.roundTripDirectionDeg ?? 0) == 0
+              ? spurred
+              : _rectangularLoop(_start, sideM: 1000),
+        );
+        final container = _container(backend);
+
+        await container
+            .read(smartLoopControllerProvider.notifier)
+            .search(LoopRequest(start: _start, targetM: targetM));
+
+        final state = container.read(smartLoopControllerProvider);
+        expect(
+          state.candidates.where((c) => c.farFromTarget),
+          isNotEmpty,
+          reason:
+              'held fallbacks are emitted once no clean at-target loop exists',
+        );
+        expect(
+          state.candidates.any(
+            (c) => isMaterialReversedStem(c.quality.reversedStems),
+          ),
+          isTrue,
+        );
+        expect(state.current!.farFromTarget, isTrue);
+        expect(
+          isMaterialReversedStem(state.current!.quality.reversedStems),
+          isFalse,
+          reason: 'the clean wrong-length loop outranks the spurred one here',
+        );
+        expect(
+          backend.queries,
+          hasLength(15),
+          reason:
+              '8 directions plus one retry for each of the seven wrong-length '
+              'directions; the spur itself buys no request',
+        );
+      },
+    );
+
+    test('allowSameWayBack counts reversed loops towards enough', () async {
+      final backend = FakeLoopBackend(
+        geometryFor: (_) => _loopWithSpur(_start, 500),
+      );
+      final container = _container(backend);
+
+      await container
+          .read(smartLoopControllerProvider.notifier)
+          .search(
+            const LoopRequest(start: _start, targetM: 9000),
+            allowSameWayBack: true,
+          );
+
+      final state = container.read(smartLoopControllerProvider);
+      expect(
+        state.candidates.where(
+          (c) => isMaterialReversedStem(c.quality.reversedStems),
+        ),
+        isNotEmpty,
+      );
+      expect(
+        backend.queries.length,
+        lessThan(smartLoopDirections),
+        reason: 'the requested out-and-back shape still ends at enough',
+      );
+    });
+
     test('puts the best loop straight into the planner', () async {
       final container = _container(FakeLoopBackend());
 
@@ -608,6 +734,27 @@ void main() {
       expect(container.read(plannerControllerProvider).waypoints, isEmpty);
     });
   });
+}
+
+/// A rectangular loop of roughly four times [sideM].
+List<LatLng> _rectangularLoop(LatLng southWest, {double sideM = 2000}) {
+  final north = destinationPoint(southWest, 0, sideM);
+  final northEast = destinationPoint(north, 90, sideM);
+  final east = destinationPoint(southWest, 90, sideM);
+  return <LatLng>[southWest, north, northEast, east, southWest];
+}
+
+/// [_rectangularLoop] with a dead-end stem ridden out and back first.
+List<LatLng> _loopWithSpur(LatLng southWest, double stemM) {
+  final middle = destinationPoint(southWest, 90, stemM / 2);
+  final end = destinationPoint(southWest, 90, stemM);
+  return <LatLng>[
+    southWest,
+    middle,
+    end,
+    middle,
+    ..._rectangularLoop(southWest),
+  ];
 }
 
 /// Answers the query heading north at once and keeps every other one routing

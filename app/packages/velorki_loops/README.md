@@ -40,13 +40,15 @@ class PerimeterStrategy implements CandidateStrategy {
 }
 
 class LoopFeatures { double lengthM, targetM, lengthError, ascentPerKm,
-    unpavedShare, cyclewayShare, busyShare, repeatedSegmentRatio;
-    Map<String, double> toMap(); }
+    unpavedShare, cyclewayShare, busyShare, repeatedSegmentRatio, reversedStemRatio;
+    double get nonStemRepeatedSegmentRatio; Map<String, double> toMap(); }
 class LoopScore { double total; LoopFeatures features; Map<String, double> contributions; }
 class RouteScorer {
   const RouteScorer(LoopPrefs prefs);
-  LoopFeatures features(RouteResult result, {required double targetM});
-  LoopScore score(RouteResult result, {required double targetM});
+  LoopFeatures features(RouteResult result, {required double targetM,
+      ReversedStems? reversedStems});
+  LoopScore score(RouteResult result, {required double targetM,
+      ReversedStems? reversedStems});
   LoopScore scoreFeatures(LoopFeatures f);
   double hillsTerm(double ascentPerKm);
   double surfaceTerm(double unpavedShare);
@@ -58,10 +60,17 @@ class RepeatedGeometry {
   factory RepeatedGeometry.of(List<LatLng> points, {int precision = 4});
   double get ratio;
 }
+class ReversedStems {
+  factory ReversedStems.of(List<LatLng> points);
+  double routeM, stemM, share;
+  int count;
+}
+bool isMaterialReversedStem(ReversedStems stems);
 class LoopQuality {
   factory LoopQuality.of(RouteResult result,
       {int precision = 4, List<LatLng> waypoints = const []});
   double lengthM, offRoadM, waypointOffsetM; RepeatedGeometry repeated;
+  ReversedStems reversedStems;
   double get offRoadShare, repeatedShare;
 }
 class LoopFilter {
@@ -82,7 +91,7 @@ class LoopPlanner {
       RouteScorer? scorer, int concurrency = 3,
       Duration timeout = const Duration(seconds: 25),
       int maxCandidates = 12, int topN = 3,
-      LoopFilter filter = const LoopFilter(), int maxRetries = 1});
+      LoopFilter filter = const LoopFilter(), int maxRetries = 3, int? enough});
   Future<List<LoopCandidate>> plan(LoopRequest request);   // top three, best first
   Stream<LoopCandidate> planStream(LoopRequest request);   // completion order
 }
@@ -134,7 +143,8 @@ rewards outweigh the penalties.
 | `surface` | 1.0 | paved: `unpavedShare`; mixed: `max(0, unpavedShare - 0.4)`; gravel: `-unpavedShare` |
 | `cycleway` | -1.0 | `cyclewayShare` (a reward) |
 | `busy` | 2.0, doubled when `avoidTraffic` | `busyShare` |
-| `repeated` | 8.0 | `repeatedSegmentRatio` |
+| `nonStemRepeated` | 8.0 | `max(0, repeatedSegmentRatio - reversedStemRatio)` |
+| `reversedStem` | 32.0 | `reversedStemRatio`: unique one-way road in contiguous mirrored reversals |
 
 `repeatedSegmentRatio` hashes each consecutive point pair with both ends
 rounded to 4 decimals (about 11 m) and without direction, so riding a road back
@@ -144,6 +154,26 @@ round to the same coordinate are skipped. Metres rather than pairs because a
 route's points are OSM nodes: a four-kilometre ferry leg is one pair and a
 roundabout is thirty, and counting pairs called a route that spent a quarter of
 its length doubled back "2 % repeated".
+
+`ReversedStems` instead keys each edge by exact coordinate equality, with no
+decimal-grid rounding. That matches real reversals because BRouter emits the
+same OSM node coordinates when a way is ridden back, while parallel
+carriageways even a metre apart do not merge. It is still geometry-only:
+parallel ways sharing exact end nodes cannot be told apart from one way.
+Direction is kept. An edge occurrence is repeated when its undirected key has
+already been seen; each maximal contiguous run of repeated edges is matched
+backwards against an earlier opposite traversal. At an unmatched position in a
+run the longest contiguous mirrored match is measured and then skipped, so the
+first return edge is the reverse of the last outbound stem edge. Turnaround
+geometry between the outbound and return copies is simply outside the match:
+there is no turnaround cap, no stem-length cap and no start/end or whole-route
+exemption. A lollipop access stem is therefore measured like any other
+reversed stem. Overlapping matches are deduplicated by undirected edge, making
+`stemM` unique one-way road length rather than out-and-back travel. `routeM`
+is the full travelled polyline length. Building the indexes is linear in the
+edge count. If an edge has at most `k` earlier opposite occurrences, matching
+is `O(nk)`; usual routed geometry keeps it small, while pathological
+alternation over the same edge can be quadratic.
 
 ## Filtering
 
@@ -160,10 +190,12 @@ loop at all, and the planner drops what it rejects:
 (a quarter), asked through `tooFarFromTarget` rather than `reject`: a 38 km
 answer to a 30 km request *is* a loop, it is just not the one the rider asked
 for. The planner holds it back instead of throwing it away, retries the query
-with the radius scaled by `target / length`, and shows the held candidate only
-once every retry is spent and nothing nearer the target came back — flagged
-`LoopCandidate.farFromTarget`, so the sheet's log says the budget ran out
-rather than leaving the rider wondering. A quarter is the band a rider reads
+with the radius scaled by `target / length`, and shows the held candidates
+once every retry is spent if no materially clean candidate at the target
+distance came back — flagged `LoopCandidate.farFromTarget`, so the sheet's log
+says the budget ran out rather than leaving the rider wondering. An at-target
+loop with a material reversed stem does not hide them: the scorer arbitrates
+between stem and length error. A quarter is the band a rider reads
 as "about what I asked for"; it is deliberately wider than the scorer's
 `lengthError` term, which then ranks what is inside it. From Funchal a 30 km
 request used to answer 38 km first, because the candidates nearest the target
@@ -186,9 +218,19 @@ deadline on more.
 
 The repeat weight is deliberately higher than the length weight: among the
 candidates that survive `LoopFilter`, the least doubled one should win even
-when it is a few kilometres further from the target, because the spur is what
-the rider sees on the map. A tenth ridden twice costs as much as being 27 % off
-the distance.
+when it is a few kilometres further from the target, because the doubling is
+what the rider sees on the map. A tenth ridden twice outside a stem costs as
+much as being 27 % off the distance. Stem metres are not charged twice:
+`nonStemRepeatedSegmentRatio` subtracts `reversedStemRatio` from
+`repeatedSegmentRatio` and clamps at zero because the two measurements use
+different edge identity and denominators. The stem weight is 32 by deliberate
+ordering, not inheritance: a 3 % dead-end stem costs 0.96, worse than the
+0.75 maximum length contribution of a materially clean loop at the edge of
+the accepted band (`3 * 0.25`). The reversed-stem term is continuous rather
+than a pass/fail threshold: even a small mirrored reversal ranks worse, while
+a material one — at least 250 m of matched one-way stem and at least one
+percent of the route — is also ineligible for the planner's early `enough`
+termination.
 
 `LoopScore.features` and `LoopScore.contributions` are both public so the UI
 can explain a ranking ("12 % too long, 38 % gravel") instead of showing a bare
@@ -203,10 +245,27 @@ skipped, so a flaky network or an unroutable direction degrades the result
 instead of breaking it; a retry may be appended to the queue while it runs. A `timeout` cancels the whole run through a shared `CancelToken`.
 
 A candidate the filter accepts but `tooFarFromTarget` flags is held back
-rather than emitted, and only the held pool is emitted — best first, with
-`farFromTarget` set — when the run ends with nothing inside the band. So a run
-that routed anything the filter accepts never answers with nothing, whether it
-ended on its own or on the deadline.
+rather than emitted. The held pool is emitted — best first, with
+`farFromTarget` set — when the run ends with no materially clean candidate
+inside the band, even if a materially spurred at-target candidate was already
+shown. So a run that routed anything the filter accepts never answers with
+nothing, whether it ended on its own or on the deadline.
+
+`enough` counts only materially clean candidates at the requested distance.
+A material reversed stem is still emitted and ranked — it may be the only loop
+the network offers — but it neither ends the search nor buys an extra rotated
+request; retries remain the existing no-route, rejected-candidate and
+wrong-length ones. Material spurs still count as accepted for retry
+suppression, a deliberate cost bound. Because they do not count towards
+`enough`, early cancellation engages less often in spur-prone networks: the
+common case there is all eight directions plus any pre-existing retries rather
+than stopping after about three directions. That is deliberate quality over
+search speed; no spur-specific requests are added. With `allowSameWayBack` the
+geometry cannot tell the asked-for out-and-back from a spur, so reversed stems
+do not affect `enough` there. In the oracle corpus six of the seven
+filter-passing round-trips have material stems; that corpus is a small parity
+fixture, not a representative sample, so real-world cost measurement is still
+desirable.
 
 `planStream` does the same work but emits each candidate as soon as it is
 scored, in **completion order**, for progressive UI; nothing is routed until

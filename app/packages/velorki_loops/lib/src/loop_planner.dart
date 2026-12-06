@@ -6,6 +6,7 @@ import 'package:velorki_brouter/velorki_brouter.dart';
 import 'loop_request.dart';
 import 'quality.dart';
 import 'scorer.dart';
+import 'spurs.dart';
 import 'strategies.dart';
 
 /// One routed and scored loop: the query that produced it, the route itself
@@ -38,12 +39,13 @@ class LoopCandidate {
   final LoopQuality quality;
 
   /// Whether this one misses the requested distance by more than
-  /// [LoopFilter.maxLengthError] and is only being shown because the planner
-  /// spent its whole retry budget without finding anything closer.
+  /// [LoopFilter.maxLengthError] and is only being shown because the search
+  /// ended — retries spent or the deadline reached — without a materially
+  /// clean loop at the right distance.
   ///
-  /// The planner never emits one of these while it still has a loop at the
-  /// right distance to offer, so a `true` here says "this is the best that
-  /// was reachable", which is worth a line in the log.
+  /// The planner never emits one of these once a materially clean loop at
+  /// the right distance has been shown, so a `true` here says "this is the
+  /// best that was reachable", which is worth a line in the log.
   final bool farFromTarget;
 
   @override
@@ -127,12 +129,21 @@ class LoopPlanner {
   /// to spend the deadline on more.
   final int maxRetries;
 
-  /// How many loops at the distance asked for end the search: the requests
-  /// still running are cancelled with [enoughReason] and nothing more is
-  /// tried. `null` tries everything. A direction that is going to come back
-  /// as no loop is often the slowest to route (a circle point in water that
-  /// snaps to the far shore sends the route round by a bridge), so the last
-  /// routings of a search are usually the costly, useless ones.
+  /// How many materially clean loops at the distance asked for end the
+  /// search: the requests still running are cancelled with [enoughReason] and
+  /// nothing more is tried. `null` tries everything. A direction that is going
+  /// to come back as no loop is often the slowest to route (a circle point in
+  /// water that snaps to the far shore sends the route round by a bridge), so
+  /// the last routings of a search are usually the costly, useless ones.
+  ///
+  /// A material reversed stem does not count here. It is still emitted and
+  /// ranked — it may be the only loop the network offers — but it does not end
+  /// the search before directions without one have been tried. It does not
+  /// trigger an extra retry either. That is deliberately quality over search
+  /// speed: no spur-specific request is added, but in a spur-prone network
+  /// early cancellation engages less often. When the rider explicitly allows
+  /// the same way back, geometry cannot tell an intentional out-and-back from
+  /// a spur, so every candidate counts as before.
   final int? enough;
 
   /// The [CancelToken.reason] the planner cancels its requests with once
@@ -151,9 +162,10 @@ class LoopPlanner {
   /// A loop that routed fine but missed the requested distance by more than
   /// [LoopFilter.maxLengthError] is held back rather than skipped: the same
   /// query is asked again with the radius corrected towards the target, and
-  /// the held candidate is only shown once the retries are spent and nothing
-  /// nearer the target came back — so the answer is never empty when
-  /// something routed and passed the [filter].
+  /// the held candidate is only shown once the retries are spent if no
+  /// materially clean loop at the target distance came back. The scorer then
+  /// arbitrates between it and any spurred at-target loop, so the answer is
+  /// never empty when something routed and passed the [filter].
   Future<List<LoopCandidate>> plan(LoopRequest request) async {
     final found = await planStream(request).toList();
     found.sort((a, b) => a.score.total.compareTo(b.score.total));
@@ -204,9 +216,10 @@ class LoopPlanner {
 
     final accepted = <String, int>{};
     // Loops that are real loops but the wrong length: kept aside in case the
-    // retries find nothing better.
+    // retries find nothing materially clean at the requested distance.
     final held = <LoopCandidate>[];
-    var shown = 0;
+    var materiallyCleanShown = false;
+    var cleanEnough = 0;
 
     // Queues another attempt at an entry, with the bearing rotated and the
     // radius corrected by what the result (when there is one) came back as.
@@ -258,7 +271,11 @@ class LoopPlanner {
           final candidate = LoopCandidate(
             query: entry.query,
             result: result,
-            score: scorer.score(result, targetM: request.targetM),
+            score: scorer.score(
+              result,
+              targetM: request.targetM,
+              reversedStems: quality.reversedStems,
+            ),
             strategy: entry.strategy,
             quality: quality,
             farFromTarget: tooFar != null,
@@ -272,11 +289,27 @@ class LoopPlanner {
             retry(entry, result);
             continue;
           }
+          // A material spur still counts as accepted. This is a deliberate
+          // cost/quality decision: once a strategy has anything showable it
+          // does not keep rotating past its first retry, even when that loop
+          // is spurred. Together with the absence of spur-triggered retries
+          // it bounds the search cost; only early termination treats the spur
+          // as not materially clean.
           accepted[entry.strategy] = (accepted[entry.strategy] ?? 0) + 1;
-          shown++;
+          // RouteQuery's library-level default is allowSameWayBack=true for
+          // BRouter compatibility; the loop strategies built here explicitly
+          // pass false. A custom strategy that leaves the default is treated
+          // as having asked for the out-and-back shape.
+          final materiallyClean =
+              entry.query.allowSameWayBack ||
+              !isMaterialReversedStem(quality.reversedStems);
+          if (materiallyClean) {
+            materiallyCleanShown = true;
+            cleanEnough++;
+          }
           out.add(candidate);
           final enough = this.enough;
-          if (enough != null && shown >= enough && !cancel.isCancelled) {
+          if (enough != null && cleanEnough >= enough && !cancel.isCancelled) {
             cancel.cancel(enoughReason);
           }
         } on RoutingException catch (e) {
@@ -296,11 +329,11 @@ class LoopPlanner {
       deadline.cancel();
     }
 
-    // Every retry is spent and nothing came back at the distance that was
-    // asked for, so the held loops are all there is. Show them, best first:
-    // a 38 km answer to a 30 km request is worse than a 30.7 km one and
-    // better than an empty sheet.
-    if (shown == 0 && held.isNotEmpty && !out.isClosed) {
+    // Every retry is spent and nothing materially clean came back at the
+    // distance that was asked for. Show the held loops as well, best first:
+    // a clean 38 km answer to a 30 km request can outrank a spurred 30 km
+    // one, and either beats an empty sheet.
+    if (!materiallyCleanShown && held.isNotEmpty && !out.isClosed) {
       held.sort((a, b) => a.score.total.compareTo(b.score.total));
       for (final candidate in held) {
         out.add(candidate);

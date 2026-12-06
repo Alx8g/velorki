@@ -10,5 +10,6 @@ export 'src/loop_planner.dart';
 export 'src/loop_request.dart';
 export 'src/quality.dart';
 export 'src/scorer.dart';
+export 'src/spurs.dart';
 export 'src/strategies.dart';
 export 'src/version.dart';

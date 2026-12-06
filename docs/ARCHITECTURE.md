@@ -521,20 +521,32 @@ features (`startWebPlus`). The relay checks the id with RevenueCat on every
 call as for the apps; it has no endpoint of its own for the browser. The
 browser never writes a record or makes a RevenueCat id.
 
-**Smart loops.** `velorki_loops` is a pure algorithm, no model involved. From a
-`LoopRequest` three strategies generate candidates: `RoundtripStrategy` (BRouter
-`engineMode=4`, an explicit `direction`) in 8 directions, `ViaOutAndBackStrategy`
-(start → via → start, `allowSamewayback=false`) and `PerimeterStrategy` as a
-fallback. `RouteScorer` weighs length error, ascent per km against the preferred
-band, unpaved share, cycleway and bike-network share, repeated segments and
-primary/trunk share; `LoopPlanner.plan()` runs at most 12 with a 25 s timeout.
-Every query carries `profile:allow_ferries=0`, and `LoopFilter` drops what is
-not a loop before it is scored: a candidate with more than 100 m off the road
-network (a ferry, a beeline), more than a tenth of its length ridden twice, or
-an invented waypoint that ended up over 500 m from the route it produced. Any of
-those is retried with the bearing rotated 18° and the round-trip radius
-corrected by how far the answer missed the target; a strategy that has produced
-nothing keeps rotating up to three times.
+**Smart loops.** `velorki_loops` is a pure algorithm, no model involved. The
+sheet uses `RoundtripStrategy` (BRouter `engineMode=4`, an explicit `direction`)
+in 8 directions, with a 30-minute safety deadline, so a `LoopRequest.via` does
+not produce a query there. `RouteScorer` weighs length error, ascent per km
+against the preferred band, unpaved share, cycleway, non-stem repeated segments,
+reversed stems and primary/trunk share. Stems are measured geometry-only by
+exact-coordinate edge identity — parallel carriageways do not merge, while
+parallel ways sharing exact end nodes cannot be told apart — and penalised
+separately from other repeats, with no stem-length, turnaround or start/end
+exemption. Every query carries `profile:allow_ferries=0`, and `LoopFilter` drops
+what is not a loop before it is scored: a candidate with more than 100 m off
+the road network (a ferry, a beeline), more than a tenth of its length ridden
+twice, or an invented waypoint that ended up over 500 m from the route it
+produced. Any of those is retried with the bearing rotated 18° and the
+round-trip radius corrected by how far the answer missed the target; a strategy
+that has produced nothing keeps rotating up to three times. A wrong-length loop
+is held until the retries are spent, then shown if no materially clean
+at-target loop was shown. A material reversed stem (at least 250 m and one percent of
+the route) stays visible and scores worse but does not count towards
+`smartLoopEnough` or buy another rotated request; when the rider allows the
+same way back it does not affect `enough`. This deliberately chooses quality
+over search speed: no spur-specific requests are added, but because material
+spurs postpone `enough`, early cancellation engages less often and spur-prone
+searches commonly route all 8 directions plus the pre-existing retries. In the
+oracle corpus six of the seven filter-passing round-trips are material; that
+fixture is not representative, so real-world measurement is desirable.
 
 **Assistant.** A card in the Plan tab's sheet slot in place of the planner's
 card (no modal: the map beside it stays the map), reading `PlannerState`. A

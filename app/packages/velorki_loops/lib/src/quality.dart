@@ -4,6 +4,7 @@ import 'package:velorki_brouter/velorki_brouter.dart';
 import 'package:velorki_geo/velorki_geo.dart';
 
 import 'loop_request.dart';
+import 'spurs.dart';
 
 /// How much of a route is ridden more than once.
 ///
@@ -80,11 +81,14 @@ class LoopQuality {
     required this.offRoadM,
     required this.repeated,
     this.waypointOffsetM = 0,
+    this.reversedStems = ReversedStems.none,
   });
 
   /// Measures [result].
   ///
-  /// [waypoints] are the *synthetic* points the query asked for
+  /// [precision] quantises only [RepeatedGeometry]; reversed stems always use
+  /// exact-coordinate edge identity. [waypoints] are the *synthetic* points
+  /// the query asked for
   /// ([syntheticPoints]): how far the router had to go to find a way for one
   /// of them is [waypointOffsetM]. Pass none and it stays zero.
   factory LoopQuality.of(
@@ -96,6 +100,7 @@ class LoopQuality {
     offRoadM: result.surfaceStats.offRoadShare * result.lengthM,
     repeated: RepeatedGeometry.of(result.positions, precision: precision),
     waypointOffsetM: _worstOffset(waypoints, result.positions),
+    reversedStems: ReversedStems.of(result.positions),
   );
 
   static double _worstOffset(List<LatLng> waypoints, List<LatLng> route) {
@@ -122,6 +127,11 @@ class LoopQuality {
   /// How much of the geometry is ridden twice.
   final RepeatedGeometry repeated;
 
+  /// Reversed stems measured in the geometry. Unlike [repeated], which
+  /// counts every metre ridden again, this is the unique one-way length of
+  /// contiguous exact-coordinate sequences retraced in the opposite direction.
+  final ReversedStems reversedStems;
+
   /// How far the worst synthetic waypoint ended up from the route, in metres.
   ///
   /// A point invented on a circle around a coastal start lands in the water;
@@ -141,6 +151,7 @@ class LoopQuality {
       'LoopQuality(${(lengthM / 1000).toStringAsFixed(1)} km, '
       'offRoad ${offRoadM.round()} m, '
       'repeated ${(repeatedShare * 100).toStringAsFixed(1)} %, '
+      'reversed stem ${reversedStems.stemM.round()} m, '
       'waypoint off by ${waypointOffsetM.round()} m)';
 }
 
