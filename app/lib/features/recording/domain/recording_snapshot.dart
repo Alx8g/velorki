@@ -228,8 +228,8 @@ class RecordingSnapshot {
   /// How many fixes are in the journal.
   final int pointCount;
 
-  /// The fixes accepted since the previous snapshot, so the UI can extend the
-  /// track line without the whole track being sent every second.
+  /// The fixes accepted since the previous snapshot, so the UI can extend its
+  /// append-only track without copying the ride behind them.
   final List<LatLng> newPoints;
 
   /// Heart rate a sensor is reporting right now, `null` when none is or the

@@ -30,14 +30,6 @@ void main() {
     expect(branch.series, isNot(same(one.series)));
   });
 
-  test('suffix reads only the addition, in order', () {
-    final track = AppendOnlyList<int>.of(const <int>[1, 2, 3]);
-
-    expect(track.suffix(1), <int>[2, 3]);
-    expect(track.suffix(3), isEmpty);
-    expect(() => track.suffix(4), throwsRangeError);
-  });
-
   test('the list cannot be written through the view', () {
     final track = AppendOnlyList<int>.of(const <int>[1, 2]);
 

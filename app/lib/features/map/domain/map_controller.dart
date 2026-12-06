@@ -90,16 +90,10 @@ abstract class MapController {
 
   /// A recorded or recording track, drawn distinct from planned routes.
   ///
-  /// This replaces the plain track. A recording that is only extending it
-  /// calls [appendTrackLine] instead, so the new fixes alone cross the
-  /// interface; the whole line is still what is drawn and replayed.
+  /// This replaces the plain track. A recording hands its append-only list
+  /// over again every time it grows: the object is cheap to pass, and its
+  /// series and length let the implementation draw only what is new.
   Future<void> setTrackLine(List<LatLng> points);
-
-  /// Adds [points], in ride order, to the plain track most recently set.
-  ///
-  /// With no plain track on the map — after [setTrackSegments], or before the
-  /// first [setTrackLine] — they start one. An empty list changes nothing.
-  Future<void> appendTrackLine(List<LatLng> points);
 
   /// The same track cut into pieces and coloured by how fast each was ridden,
   /// or each in a colour of its own ([TrackSegment.coloured]).

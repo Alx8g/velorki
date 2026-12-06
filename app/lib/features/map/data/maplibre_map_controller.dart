@@ -2681,16 +2681,6 @@ class MaplibreMapControllerAdapter implements MapController {
   }
 
   @override
-  Future<void> appendTrackLine(List<LatLng> points) {
-    if (points.isEmpty) return Future<void>.value();
-    _track = _trackSegments.isEmpty
-        ? _track.appendAll(points)
-        : AppendOnlyList<LatLng>.of(points);
-    _trackSegments = const <TrackSegment>[];
-    return _queuedTrackWrite();
-  }
-
-  @override
   Future<void> setTrackSegments(List<TrackSegment> segments) {
     _trackSegments = List<TrackSegment>.unmodifiable(segments);
     _track = AppendOnlyList<LatLng>();

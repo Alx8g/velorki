@@ -76,19 +76,6 @@ final class AppendOnlyList<E> extends ListBase<E> {
     );
   }
 
-  /// The points from [start] to the end, lazily, so reading one incoming
-  /// batch does not copy the track behind it.
-  Iterable<E> suffix(int start) {
-    RangeError.checkValidRange(start, null, _length);
-    return _suffix(start);
-  }
-
-  Iterable<E> _suffix(int start) sync* {
-    for (var i = start; i < _length; i++) {
-      yield _backing[i];
-    }
-  }
-
   List<E> _appendableBacking() {
     if (_length == _backing.length) return _backing;
     return List<E>.of(_backing.take(_length), growable: true);

@@ -66,7 +66,7 @@ class TestMapController implements MapController {
   /// The segments of the last [setTrackSegments] call.
   List<TrackSegment> trackSegments = const <TrackSegment>[];
 
-  /// The plain track as [setTrackLine] and [appendTrackLine] have built it.
+  /// The plain track as [setTrackLine] last drew it.
   List<LatLng> trackLine = const <LatLng>[];
 
   /// The last camera target.
@@ -227,14 +227,6 @@ class TestMapController implements MapController {
     trackSegments = const <TrackSegment>[];
     trackLine = List<LatLng>.of(points);
     calls.add(MapCall('setTrackLine', [points]));
-  }
-
-  @override
-  Future<void> appendTrackLine(List<LatLng> points) async {
-    if (points.isEmpty) return;
-    trackSegments = const <TrackSegment>[];
-    trackLine = <LatLng>[...trackLine, ...points];
-    calls.add(MapCall('appendTrackLine', [points]));
   }
 
   @override

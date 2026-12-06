@@ -1178,21 +1178,14 @@ class _RecordingScreenState extends ConsumerState<RecordingScreen> {
     }
     if (_drawing) {
       final track = state.track;
-      final replaced =
-          _drawnTrackSeries != track.series ||
-          _drawnTrackPoints < 0 ||
-          _drawnTrackPoints > track.length;
-      if (replaced) {
+      if (_drawnTrackSeries != track.series ||
+          _drawnTrackPoints != track.length) {
+        // The object itself is cheap to hand over. Its series and length are
+        // what the map needs to tell growth from a replacement, so growth can
+        // be drawn incrementally without copying the ride behind each fix.
         _drawnTrackSeries = track.series;
         _drawnTrackPoints = track.length;
         unawaited(map.setTrackLine(track));
-      } else if (track.length != _drawnTrackPoints) {
-        // Only the fixes since the line on the map cross the interface. The
-        // append-only track hands them out without copying what is already
-        // drawn; the map still owns the whole line for a style replay.
-        final added = track.suffix(_drawnTrackPoints).toList(growable: false);
-        _drawnTrackPoints = track.length;
-        unawaited(map.appendTrackLine(added));
       }
     }
     final snapshot = state.snapshot;
