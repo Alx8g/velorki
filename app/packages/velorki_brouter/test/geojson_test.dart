@@ -167,6 +167,22 @@ void main() {
       expect(roundabout.angleDeg, -95);
     });
 
+    test('a clockwise roundabout exit count is positive', () {
+      final r = parseWithHints(<Object?>[
+        [2, 14, -1, 310.5, 95],
+      ]);
+
+      expect(r.turns, [
+        const TurnHint(
+          pointIndex: 2,
+          kind: TurnKind.roundaboutLeft,
+          exitNumber: 1,
+          distanceToNextM: 310.5,
+          angleDeg: 95,
+        ),
+      ]);
+    });
+
     test('the plain columns survive', () {
       final right = hinted.turns.first;
       expect(right.exitNumber, 0);

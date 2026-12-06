@@ -154,7 +154,7 @@ class TurnHint {
     return TurnHint(
       pointIndex: index,
       kind: kind,
-      exitNumber: row.length > 2 ? _int(row[2]) ?? 0 : 0,
+      exitNumber: row.length > 2 ? (_int(row[2]) ?? 0).abs() : 0,
       distanceToNextM: row.length > 3 ? _double(row[3]) ?? 0 : 0,
       angleDeg: row.length > 4 ? _double(row[4]) ?? 0 : 0,
     );
@@ -180,7 +180,7 @@ class TurnHint {
     return TurnHint(
       pointIndex: index,
       kind: kind,
-      exitNumber: _int(map['x']) ?? 0,
+      exitNumber: (_int(map['x']) ?? 0).abs(),
       distanceToNextM: _double(map['d']) ?? 0,
       angleDeg: _double(map['a']) ?? 0,
       note: map['n'] is String ? map['n'] as String : null,

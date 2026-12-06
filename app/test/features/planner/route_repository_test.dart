@@ -425,6 +425,19 @@ void main() {
     expect(encodeTurns(const <TurnHint>[]), isNull);
   });
 
+  test(
+    'a negative roundabout exit saved by an older version reads positive',
+    () {
+      expect(decodeTurns('[{"i":2,"k":14,"x":-1}]'), [
+        const TurnHint(
+          pointIndex: 2,
+          kind: TurnKind.roundaboutLeft,
+          exitNumber: 1,
+        ),
+      ]);
+    },
+  );
+
   test('a turn point saved with a plan goes into the route\'s turns, and '
       'the link and creator survive a save over the route', () async {
     final route = syntheticRoute(
